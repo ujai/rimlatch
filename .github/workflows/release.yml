@@ -103,7 +103,7 @@ jobs:
           set -euo pipefail
           echo "npm $(npm --version)"
           version="${RELEASE_TAG#v}"
-          tarball="pack/rimlatch-${version}.tgz"
+          tarball="./pack/rimlatch-${version}.tgz"
           if [ ! -f "$tarball" ]; then
             echo "::error::Verified tarball $tarball not found."
             exit 1
