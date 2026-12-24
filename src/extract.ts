@@ -1,6 +1,7 @@
 import type ts from "typescript";
 import { parse } from "./ast.js";
 import { extractAstro } from "./extractors/astro.js";
+import { extractCloudflarePages } from "./extractors/cloudflare-pages.js";
 import { extractCloudflare } from "./extractors/cloudflare.js";
 import { extractNextjs } from "./extractors/nextjs.js";
 import type { Ctx } from "./extractors/shared.js";
@@ -45,6 +46,7 @@ export function extract(dir: string, policy: ResolvedPolicy): Extraction {
   extractNextjs(ctx);
   extractAstro(ctx);
   extractCloudflare(ctx);
+  extractCloudflarePages(ctx);
   const signals = extractSignals(ctx);
 
   const entries = ctx.entries.map((e) => ({
@@ -53,14 +55,14 @@ export function extract(dir: string, policy: ResolvedPolicy): Extraction {
     abuseControls: [...e.abuseControls].sort(cmp),
   }));
   const lock: RimLatch = {
-    schemaVersion: 1,
-    adapters: [...ctx.adapters].sort(),
+    schemaVersion: 2,
+    adapters: [...ctx.adapters].sort(cmp),
     entries: canonicalList(entries, (e) => fields(e.kind, e.framework, e.target, e.method, e.file)),
     proxies: canonicalList(ctx.proxies, (p) => p.file),
     workers: canonicalList(ctx.workers, (w) => fields(w.file, w.env)),
     headers: canonicalList(ctx.headers, (h) => fields(h.file, h.pathPattern)),
     publicEnvKeys: [...ctx.publicEnvKeys].sort(cmp),
-    scriptOrigins: canonicalList(ctx.scriptOrigins, (s) => fields(s.origin, s.file, s.pinnedCdn, s.hasSri)),
+    scriptOrigins: canonicalList(ctx.scriptOrigins, (s) => fields(s.origin, s.path, s.file, s.pinnedCdn, s.hasSri)),
     ...(signals.tenantQueries ? { tenantQueries: signals.tenantQueries } : {}),
   };
   return { lock, privateEnvKeys: signals.privateEnvKeys };

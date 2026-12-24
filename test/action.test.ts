@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { MAX_TIMEOUT } from "../src/probe.js";
-import { git, makeRepo, POLICY, rimlatch, serve, site, tempDir, TEXT, write } from "./helpers.js";
+import { git, makeRepo, POLICY, rimlatch, rimlatchAsync, serve, site, tempDir, TEXT, write } from "./helpers.js";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -16,6 +16,8 @@ const ENV_OF = {
   dir: "RL_DIR",
   build: "RL_BUILD",
   "markdown-output": "RL_MARKDOWN",
+  "sarif-output": "RL_SARIF",
+  "fail-on-review": "RL_FAIL_ON_REVIEW",
   url: "RL_URL",
   policy: "RL_POLICY",
   timeout: "RL_TIMEOUT",
@@ -124,6 +126,14 @@ function action(t: TestContext, workspace: string, inputs: Inputs = {}, extra: E
   });
 }
 
+/** A `PATH` on which `tool` is the `/bin/sh` script `body`, ahead of the node running this test and everything else. */
+function shimmed(t: TestContext, tool: string, body: string): string {
+  const bin = tempDir(t);
+  writeFileSync(join(bin, tool), `#!/bin/sh\n${body}`);
+  chmodSync(join(bin, tool), 0o755);
+  return [bin, dirname(process.execPath), process.env.PATH ?? ""].join(delimiter);
+}
+
 /** A refusal by the action itself: one fixed `::error::` line, exit 2, and the CLI never run. */
 function assertRefused(out: Run, message: string, label: string): void {
   assert.equal(out.status, 2, label + out.raw + out.stderr);
@@ -147,6 +157,156 @@ const PASS = /^rimlatch: PASS - 0 blocking, 0 for review, 0 suppressed \(probe o
 const BLOCK = /^rimlatch: BLOCK - 1 blocking, 0 for review, 0 suppressed \(probe of [^)]+\)\nBLOCK      PROBE001  /;
 const LOOPBACK_REFUSED = "127.0.0.1: refusing to probe, 127.0.0.1 is a loopback address (pass --allow-loopback to probe it)";
 const TIMEOUT_INVALID = `--timeout must be a positive integer no greater than ${MAX_TIMEOUT}`;
+/** Hardened but for the Permissions-Policy: `PROBE006`, a review finding, and nothing else. */
+const NO_PERMISSIONS = { "content-type": "text/html", "content-security-policy": "default-src 'self'; frame-ancestors 'none'", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
+const REVIEW = /^rimlatch: REVIEW - 0 blocking, 1 for review, 0 suppressed \(probe of [^)]+\)\nREVIEW     PROBE006  [^\n]+\n[^\n]+\n/;
+const FAILED_ON_REVIEW = "rimlatch: fail-on-review: the report has findings for review\n";
+
+test("ACTION probe: sarif-output writes SARIF, alone or with markdown-output, from a single probe", async (t) => {
+  const workspace = tempDir(t);
+  const scratch = tempDir(t);
+  mkdirSync(join(workspace, "reports"));
+  writeFileSync(join(workspace, "reports/old.sarif"), "stale\n");
+  const fresh = (): ReturnType<typeof serve> => serve(t, site({ "/": {} }, undefined, NO_CSP));
+  const probe = (url: string, inputs: Inputs = {}): Promise<Run> => action(t, workspace, { url, "allow-loopback": "true", ...inputs }, { RUNNER_TEMP: scratch });
+
+  // What one probe requests, to hold the runs below to.
+  const plain = await fresh();
+  assert.equal((await probe(plain.url)).status, 1);
+
+  const alone = await fresh();
+  const sarifOnly = await probe(alone.url, { "sarif-output": "reports/old.sarif" });
+  assert.equal(sarifOnly.status, 1, sarifOnly.raw);
+  assert.match(sarifOnly.stdout, BLOCK, "the log keeps the text report");
+  assert.equal(sarifOnly.summary, "", "the job summary is written only with markdown-output");
+  const written = readFileSync(join(workspace, "reports/old.sarif"), "utf8");
+  const sarif = JSON.parse(written);
+  assert.equal(sarif.version, "2.1.0");
+  assert.deepEqual(sarif.runs[0].results.map((r: { ruleId: string; level: string }) => [r.ruleId, r.level]), [["PROBE001", "error"]]);
+  assert.deepEqual(alone.seen, plain.seen, "rimlatch ran once");
+  // The action's rendering is the CLI's own.
+  assert.equal(written, (await rimlatchAsync(workspace, "probe", "--allow-loopback", "--format", "sarif", alone.url)).stdout);
+
+  const both = await fresh();
+  const together = await probe(both.url, { "sarif-output": "both.sarif", "markdown-output": "reports/both.md" });
+  assert.equal(together.status, 1, together.raw);
+  assert.match(together.stdout, /^## ❌ rimlatch: block\n\n1 blocking, 0 for review, 0 suppressed \(probe of [^)]+\)\n\n[^]*\| block \| `PROBE001` \| /);
+  assert.equal(readFileSync(join(workspace, "reports/both.md"), "utf8"), together.stdout);
+  assert.equal(together.summary, together.stdout);
+  assert.equal(JSON.parse(readFileSync(join(workspace, "both.sarif"), "utf8")).runs[0].results.length, 1);
+  assert.deepEqual(both.seen, plain.seen, "rimlatch ran once for two reports");
+  assert.equal(together.stdout, (await rimlatchAsync(workspace, "probe", "--allow-loopback", "--format", "markdown", both.url)).stdout);
+
+  assert.deepEqual(readdirSync(join(workspace, "reports")).sort(), ["both.md", "old.sarif"], "temporary reports are renamed, not left behind");
+  assert.deepEqual(readdirSync(scratch), [], "the JSON report is removed");
+});
+
+test("ACTION probe: an exit 2 leaves an existing sarif-output file untouched, and a bad path is refused before any request", async (t) => {
+  const { url, seen } = await serve(t, site({ "/": {} }));
+  const workspace = tempDir(t);
+  const outside = tempDir(t);
+  const scratch = tempDir(t);
+  write(workspace, { "reports/probe.sarif": "the last good report\n", "reports/probe.md": "the last good report\n" });
+  symlinkSync(join(outside, "secret.sarif"), join(workspace, "link.sarif"));
+  symlinkSync(outside, join(workspace, "linked"));
+
+  const refused = await action(t, workspace, { url, "sarif-output": "reports/probe.sarif", "markdown-output": "reports/probe.md", "fail-on-review": "true" }, { RUNNER_TEMP: scratch });
+  assertCliError(refused, LOOPBACK_REFUSED, "refused target");
+  const misused = await action(t, workspace, { url, "allow-loopback": "true", timeout: "soon", "sarif-output": "reports/new.sarif" }, { RUNNER_TEMP: scratch });
+  assertCliError(misused, TIMEOUT_INVALID, "invalid timeout");
+  for (const out of [refused, misused]) assert.equal(out.summary, "");
+  assert.equal(readFileSync(join(workspace, "reports/probe.sarif"), "utf8"), "the last good report\n");
+  assert.equal(readFileSync(join(workspace, "reports/probe.md"), "utf8"), "the last good report\n");
+  assert.deepEqual(readdirSync(join(workspace, "reports")).sort(), ["probe.md", "probe.sarif"], "no empty report and no temporary file is left behind");
+  assert.deepEqual(readdirSync(scratch), []);
+
+  for (const [target, message] of [
+    ["../escape.sarif", "must not contain .."],
+    [join(outside, "absolute.sarif"), "must be relative to the workspace"],
+    ["reports/probe.sarif\n", "must not contain a newline"],
+    ["link.sarif", "refusing to follow a symlink"],
+    ["linked/through.sarif", "refusing to follow a symlink"],
+    ["missing/report.sarif", "parent directory does not exist"],
+    ["reports", "not a regular file"],
+  ]) {
+    const out = await action(t, workspace, { url, "allow-loopback": "true", "sarif-output": target });
+    assertRefused(out, `sarif-output: ${message}`, JSON.stringify(target));
+  }
+  for (const target of ["reports/probe.md", "./reports//probe.md"]) {
+    const same = await action(t, workspace, { url, "allow-loopback": "true", "markdown-output": "reports/probe.md", "sarif-output": target });
+    assertRefused(same, "sarif-output: must not be the markdown-output file", target);
+  }
+  assert.deepEqual(seen, []);
+  assert.equal(existsSync(join(outside, "secret.sarif")), false);
+});
+
+test("ACTION: fail-on-review is exactly true or false, refused before the CLI runs", async (t) => {
+  const { url, seen } = await serve(t, site({ "/": {} }));
+  for (const value of ["", "yes", "TRUE", "1", "true\n"]) {
+    assertRefused(await action(t, tempDir(t), { url, "allow-loopback": "true", "fail-on-review": value }), "fail-on-review: must be true or false", JSON.stringify(value));
+    assertRefused(await action(t, tempDir(t), { "fail-on-review": value }), "fail-on-review: must be true or false", JSON.stringify(value));
+  }
+  assert.deepEqual(seen, []);
+});
+
+test("ACTION probe: fail-on-review exits 1 on a review-only report after writing it, and changes nothing else", async (t) => {
+  const workspace = tempDir(t);
+  const review = await serve(t, site({ "/": {} }, undefined, NO_PERMISSIONS));
+  const probe = (url: string, inputs: Inputs = {}): Promise<Run> => action(t, workspace, { url, "allow-loopback": "true", ...inputs });
+
+  // The CLI's contract is untouched: review-only is its exit 0.
+  assert.equal((await rimlatchAsync(workspace, "probe", "--allow-loopback", review.url)).status, 0);
+  const lenient = await probe(review.url, { "fail-on-review": "false" });
+  assert.equal(lenient.status, 0, lenient.raw);
+  assert.match(lenient.stdout, REVIEW);
+  assert.ok(!lenient.stdout.includes(FAILED_ON_REVIEW));
+
+  const strict = await probe(review.url, { "fail-on-review": "true" });
+  assert.equal(strict.status, 1, strict.raw);
+  assert.match(strict.stdout, REVIEW);
+  assert.ok(strict.stdout.endsWith(FAILED_ON_REVIEW), strict.stdout);
+  assert.equal(strict.summary, "");
+
+  const reported = await probe(review.url, { "fail-on-review": "true", "markdown-output": "review.md", "sarif-output": "review.sarif" });
+  assert.equal(reported.status, 1, reported.raw);
+  const markdown = readFileSync(join(workspace, "review.md"), "utf8");
+  assert.match(markdown, /^## 🟡 rimlatch: review\n/);
+  assert.equal(reported.stdout, markdown + FAILED_ON_REVIEW);
+  assert.equal(reported.summary, markdown, "the job summary is the report, written before the step fails");
+  assert.deepEqual(JSON.parse(readFileSync(join(workspace, "review.sarif"), "utf8")).runs[0].results.map((r: { ruleId: string; level: string }) => [r.ruleId, r.level]), [["PROBE006", "warning"]]);
+
+  const hardened = await serve(t, site({ "/": {} }));
+  const passed = await probe(hardened.url, { "fail-on-review": "true" });
+  assert.equal(passed.status, 0, passed.raw);
+  assert.match(passed.stdout, PASS);
+
+  const bare = await serve(t, site({ "/": {} }, undefined, NO_CSP));
+  const blocked = await probe(bare.url, { "fail-on-review": "true" });
+  assert.equal(blocked.status, 1, blocked.raw);
+  assert.match(blocked.stdout, BLOCK);
+  assert.ok(!blocked.stdout.includes(FAILED_ON_REVIEW), "a block is the CLI's own exit 1");
+});
+
+test("ACTION check: sarif-output and fail-on-review work without url", async (t) => {
+  const route = "export async function GET() {\n  await requireUser();\n  return Response.json([]);\n}\n";
+  // A wildcard public route is a POL001 review finding with or without a base.
+  const dir = makeRepo({ "next.config.mjs": "export default {};\n", "rimlatch.policy.json": { ...POLICY, publicRoutes: ["GET /api/public/*"] }, "app/api/a/route.ts": route });
+  const lenient = await action(t, dir, { "sarif-output": "rimlatch.sarif" });
+  assert.equal(lenient.status, 0, lenient.raw);
+  assert.match(lenient.stdout, /^rimlatch: REVIEW - 0 blocking, 1 for review, 0 suppressed \(no --base: ratchet skipped\)\nREVIEW     POL001 /);
+  const sarif = readFileSync(join(dir, "rimlatch.sarif"), "utf8");
+  assert.equal(sarif, rimlatch(dir, "check", "--format", "sarif").stdout);
+
+  const strict = await action(t, dir, { "fail-on-review": "true", "sarif-output": "rimlatch.sarif" });
+  assert.equal(strict.status, 1, strict.raw);
+  assert.ok(strict.stdout.endsWith(FAILED_ON_REVIEW), strict.stdout);
+  assert.equal(readFileSync(join(dir, "rimlatch.sarif"), "utf8"), sarif);
+
+  write(dir, { "rimlatch.policy.json": POLICY });
+  const clean = await action(t, dir, { "fail-on-review": "true" });
+  assert.equal(clean.status, 0, clean.raw);
+  assert.match(clean.stdout, /^rimlatch: PASS - /);
+});
 
 test("ACTION probe: loopback is refused unless allow-loopback is true, before any request", async (t) => {
   const { url, seen } = await serve(t, site({ "/": {} }));
@@ -641,4 +801,135 @@ test("ACTION check: without url the action still runs check, with base, build an
   assert.equal(readFileSync(join(dir, "blocked.md"), "utf8"), blocked.stdout);
   assert.equal(blocked.summary, blocked.stdout);
   assert.ok(!existsSync(join(dir, "reports")));
+});
+
+test("ACTION probe: a sarif-output that cannot be replaced puts markdown-output back as it was and exits 2", async (t) => {
+  const workspace = tempDir(t);
+  const scratch = tempDir(t);
+  const reports = join(workspace, "reports");
+  mkdirSync(reports);
+  const answer = site({ "/": {} }, undefined, NO_CSP);
+  // The SARIF path is nothing when the action checks it and a directory by the time it is replaced: the rename fails.
+  const { url } = await serve(t, (req, res) => {
+    mkdirSync(join(reports, "probe.sarif"), { recursive: true });
+    answer(req, res);
+  });
+  const run = (): Promise<Run> => action(t, workspace, { url, "allow-loopback": "true", "markdown-output": "reports/probe.md", "sarif-output": "reports/probe.sarif" }, { RUNNER_TEMP: scratch });
+
+  // A Markdown report that was not there is not left behind on its own.
+  const created = await run();
+  assert.equal(created.status, 2, created.raw + created.stderr);
+  assert.equal(created.stdout, "rimlatch: sarif-output: cannot replace the report file\n");
+  assert.equal(created.summary, "");
+  assert.deepEqual(readdirSync(reports), ["probe.sarif"]);
+
+  // One that was there is the file it was, byte for byte.
+  rmSync(join(reports, "probe.sarif"), { recursive: true });
+  writeFileSync(join(reports, "probe.md"), "the last good report\n");
+  const kept = await run();
+  assert.equal(kept.status, 2, kept.raw + kept.stderr);
+  assert.equal(kept.stdout, "rimlatch: sarif-output: cannot replace the report file\n");
+  assert.equal(kept.summary, "");
+  assert.equal(readFileSync(join(reports, "probe.md"), "utf8"), "the last good report\n");
+  assert.deepEqual(readdirSync(reports).sort(), ["probe.md", "probe.sarif"], "no temporary file and no backup is left behind");
+  assert.deepEqual(readdirSync(scratch), []);
+});
+
+test("ACTION probe: a markdown-output that cannot be put back keeps the copy of the file it replaced, names it and exits 2", async (t) => {
+  const workspace = tempDir(t);
+  const scratch = tempDir(t);
+  const reports = join(workspace, "reports");
+  write(workspace, { "reports/probe.md": "the last good report\n" });
+  const answer = site({ "/": {} }, undefined, NO_CSP);
+  // As above, the SARIF path is a directory by the time it is replaced.
+  const { url } = await serve(t, (req, res) => {
+    mkdirSync(join(reports, "probe.sarif"), { recursive: true });
+    answer(req, res);
+  });
+  // And the Markdown path takes one rename and refuses the next: the report goes in, the copy of the old file does
+  // not go back. The path is the last argument of a `node` call only when something is renamed over it.
+  const renamed = join(scratch, "renamed");
+  const PATH = shimmed(t, "node", `for last; do :; done\ncase "$last" in\n  */reports/probe.md)\n    if [ -e "$SHIM_RENAMED" ]; then exit 1; fi\n    : > "$SHIM_RENAMED"\n    ;;\nesac\nexec "${process.execPath}" "$@"\n`);
+
+  const out = await action(t, workspace, { url, "allow-loopback": "true", "markdown-output": "reports/probe.md", "sarif-output": "reports/probe.sarif" }, { RUNNER_TEMP: scratch, PATH, SHIM_RENAMED: renamed });
+  assert.equal(out.status, 2, out.raw + out.stderr);
+  const copies = readdirSync(reports).filter((name) => name.startsWith(".rimlatch."));
+  assert.equal(copies.length, 1, "the copy is the only temporary file kept, and exiting does not remove it");
+  assert.equal(readFileSync(join(reports, copies[0]), "utf8"), "the last good report\n");
+  assert.equal(out.stdout, `rimlatch: markdown-output: cannot put the report file back; the one that was there is kept beside it as ${copies[0]}\nrimlatch: sarif-output: cannot replace the report file\n`);
+  assert.equal(out.summary, "");
+  assert.deepEqual(readdirSync(reports).sort(), [copies[0], "probe.md", "probe.sarif"]);
+  assert.deepEqual(readdirSync(scratch), ["renamed"], "the JSON report is removed");
+});
+
+test("ACTION: a temporary file that cannot be created is refused with exit 2 before rimlatch runs, and none is left behind", async (t) => {
+  const { url, seen } = await serve(t, site({ "/": {} }, undefined, NO_CSP));
+  const workspace = tempDir(t);
+  const scratch = tempDir(t);
+  const calls = join(tempDir(t), "calls");
+  write(workspace, { "reports/probe.md": "the last good report\n" });
+  // A mktemp that fails on one chosen call and is the real one on every other.
+  const real = execFileSync("sh", ["-c", "command -v mktemp"], { encoding: "utf8" }).trim();
+  const PATH = shimmed(t, "mktemp", `n=$(($(cat "$SHIM_CALLS" 2> /dev/null || echo 0) + 1))\necho "$n" > "$SHIM_CALLS"\nif [ "$n" -eq "$SHIM_FAILS_AT" ]; then\n  echo "mktemp: failed to create file" >&2\n  exit 1\nfi\nexec "${real}" "$@"\n`);
+  const run = (failsAt: number, inputs: Inputs): Promise<Run> => {
+    rmSync(calls, { force: true });
+    return action(t, workspace, { url, "allow-loopback": "true", ...inputs }, { RUNNER_TEMP: scratch, PATH, SHIM_CALLS: calls, SHIM_FAILS_AT: String(failsAt) });
+  };
+
+  const pair: Inputs = { "markdown-output": "reports/probe.md", "sarif-output": "reports/probe.sarif" };
+  // In the order the files are made: the Markdown report, the copy of the one it replaces, the SARIF report, the JSON one.
+  const refused: [number, Inputs, string][] = [
+    [1, pair, "markdown-output: cannot create a temporary file"],
+    [2, pair, "markdown-output: cannot create a temporary file"],
+    [3, pair, "sarif-output: cannot create a temporary file"],
+    [4, pair, "cannot create a temporary file for the JSON report"],
+    [1, { "markdown-output": "reports/probe.md" }, "markdown-output: cannot create a temporary file"],
+    [1, { "sarif-output": "reports/probe.sarif" }, "sarif-output: cannot create a temporary file"],
+    [1, { "fail-on-review": "true" }, "cannot create a temporary file for the JSON report"],
+  ];
+  for (const [failsAt, inputs, message] of refused) {
+    const label = JSON.stringify([failsAt, inputs]);
+    assertRefused(await run(failsAt, inputs), message, label);
+    assert.deepEqual(readdirSync(join(workspace, "reports")), ["probe.md"], label);
+    assert.deepEqual(readdirSync(scratch), [], label);
+  }
+  assert.equal(readFileSync(join(workspace, "reports/probe.md"), "utf8"), "the last good report\n");
+  assert.deepEqual(seen, [], "nothing is requested for a report that cannot be written");
+
+  // With no call failing, those four are all there is, and the step is the one it was.
+  const written = await run(0, pair);
+  assert.equal(written.status, 1, written.raw + written.stderr);
+  assert.equal(readFileSync(calls, "utf8"), "4\n");
+  assert.deepEqual(readdirSync(join(workspace, "reports")).sort(), ["probe.md", "probe.sarif"]);
+  assert.deepEqual(readdirSync(scratch), []);
+});
+
+test("ACTION probe: a sarif-output the filesystem takes for the markdown-output file is refused before any request", async (t) => {
+  const { url, seen } = await serve(t, site({ "/": {} }, undefined, NO_CSP));
+  const workspace = tempDir(t);
+  const reports = join(workspace, "reports");
+  mkdirSync(reports);
+  const probe = (markdown: string, sarif: string): Promise<Run> => action(t, workspace, { url, "allow-loopback": "true", "markdown-output": markdown, "sarif-output": sarif });
+
+  // Two names of one existing file.
+  writeFileSync(join(reports, "result.md"), "the last good report\n");
+  linkSync(join(reports, "result.md"), join(reports, "linked.sarif"));
+  assertRefused(await probe("reports/result.md", "reports/linked.sarif"), "sarif-output: must not be the markdown-output file", "hard link");
+  assert.equal(readFileSync(join(reports, "result.md"), "utf8"), "the last good report\n");
+  assert.deepEqual(seen, []);
+  rmSync(join(reports, "linked.sarif"));
+
+  // Two spellings of a file that does not exist yet: one file where names fold case, two where they do not.
+  const foldsCase = existsSync(join(workspace, "REPORTS"));
+  const cased = await probe("reports/fresh.md", "reports/FRESH.md");
+  if (foldsCase) {
+    assertRefused(cased, "sarif-output: must not be the markdown-output file", "case");
+    assert.deepEqual(readdirSync(reports), ["result.md"], "the file created for the comparison is removed");
+    assert.deepEqual(seen, []);
+  } else {
+    assert.equal(cased.status, 1, cased.raw + cased.stderr);
+    assert.deepEqual(readdirSync(reports).sort(), ["FRESH.md", "fresh.md", "result.md"]);
+    assert.match(readFileSync(join(reports, "fresh.md"), "utf8"), /PROBE001/);
+    assert.equal((JSON.parse(readFileSync(join(reports, "FRESH.md"), "utf8")) as { version: string }).version, "2.1.0");
+  }
 });

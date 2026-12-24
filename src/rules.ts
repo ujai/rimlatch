@@ -1,6 +1,6 @@
 import { globMatch, isSecretShaped, LOCK_FILE, matchesAny, POLICY_FILE } from "./policy.js";
 import { canonicalJson, cmp } from "./repo.js";
-import type { Finding, Report, ResolvedPolicy, Severity, Suppression, SurfaceEntry, RimLatch } from "./types.js";
+import type { Finding, HeaderRule, Report, ResolvedPolicy, ScriptOrigin, Severity, Suppression, SurfaceEntry, RimLatch } from "./types.js";
 
 export const RULES: Record<string, { severity: Severity; title: string }> = {
   SURF001: { severity: "block", title: "Lockfile missing or out of sync with the code" },
@@ -61,6 +61,21 @@ export interface RuleInput {
 }
 
 export const entryKey = (e: SurfaceEntry): string => `${e.method} ${e.target}`;
+
+/** A named character reference the extractor could not decode: the browser may read it as any character. */
+const UNDECODED_REFERENCE = /&[A-Za-z][A-Za-z0-9]*;/;
+
+/**
+ * Whether `allowedScriptOrigins` covers a script. An entry is a whole origin (`https://cdn.example.com`), a path
+ * prefix ending in `/` (`https://cdn.jsdelivr.net/npm/pkg@1/`), or one exact script URL without its query string.
+ * A path still holding an undecoded character reference is not the path the browser requests, so only a whole
+ * origin covers it.
+ */
+const isAllowedScript = (allowed: readonly string[], s: ScriptOrigin): boolean => {
+  const url = s.origin + s.path;
+  const pathKnown = !UNDECODED_REFERENCE.test(s.path);
+  return allowed.some((entry) => entry === s.origin || (pathKnown && (entry === url || (entry.endsWith("/") && entry.startsWith(`${s.origin}/`) && url.startsWith(entry)))));
+};
 
 /** Base lookup identity: two apps in one repo can serve the same `METHOD target`, and must not shadow each other. */
 const ratchetKey = (e: SurfaceEntry): string => `${e.framework}\0${e.file}\0${entryKey(e)}`;
@@ -146,12 +161,23 @@ export function evaluate(input: RuleInput): Finding[] {
     if (w.previewUrls) add("CF002", `${where} preview_urls`, "preview URLs are enabled on a production Worker (unset counts as enabled)", w.file);
   }
 
+  const API_PATH = /\/api(?:\/|$)/;
+  const proxyFiles = new Set(head.proxies.map((p) => p.file));
+  /**
+   * Whether a header rule read from a Cloudflare Pages proxy reaches a write or API entry. The proxy runs on its
+   * directory's subtree, which is the entries whose files lie under that directory: no path pattern is compiled.
+   */
+  const proxyOverWrite = (h: HeaderRule): boolean => {
+    if (!proxyFiles.has(h.file)) return false;
+    const subtree = h.file.slice(0, h.file.lastIndexOf("/") + 1);
+    return head.entries.some((e) => e.framework === "cloudflare-pages" && e.file.startsWith(subtree) && (WRITE_METHODS.has(e.method) || API_PATH.test(e.target)));
+  };
   for (const h of head.headers) {
     const where = `${h.file} ${h.pathPattern}`;
     if (h.cors === "reflect+credentials") add("CF003", where, "reflects the request Origin with Access-Control-Allow-Credentials: true", h.file);
-    else if (h.cors === "*" && (writeFiles.has(h.file) || /\/api(?:\/|$)/.test(h.pathPattern))) {
-      add("CF003", where, "Access-Control-Allow-Origin: * on a write/API handler", h.file);
-    }
+    else if (h.cors !== "*") continue;
+    else if (writeFiles.has(h.file) || API_PATH.test(h.pathPattern)) add("CF003", where, "Access-Control-Allow-Origin: * on a write/API handler", h.file);
+    else if (proxyOverWrite(h)) add("CF003", where, "Access-Control-Allow-Origin: * set by a proxy over a write/API entry", h.file);
   }
 
   for (const key of head.publicEnvKeys) {
@@ -220,9 +246,13 @@ export function evaluate(input: RuleInput): Finding[] {
       }
     }
 
+    // Scripts are ratcheted as (origin, path) pairs: on a shared CDN the origin stays put while the package changes.
     const knownOrigins = new Set(base.scriptOrigins.map((s) => s.origin));
+    const knownScripts = new Set(base.scriptOrigins.map((s) => `${s.origin}\0${s.path}`));
     for (const s of head.scriptOrigins) {
-      if (!knownOrigins.has(s.origin) && !policy.allowedScriptOrigins.includes(s.origin)) add("STATIC001", `${s.origin} ${s.file}`, "new third-party script origin", s.file);
+      if (isAllowedScript(policy.allowedScriptOrigins, s)) continue;
+      if (!knownOrigins.has(s.origin)) add("STATIC001", `${s.origin} ${s.file}`, "new third-party script origin", s.file);
+      else if (!knownScripts.has(`${s.origin}\0${s.path}`)) add("STATIC001", `${s.origin}${s.path} ${s.file}`, "new script path on a third-party origin already in the base lock", s.file);
     }
   }
 
@@ -254,12 +284,13 @@ export function evaluate(input: RuleInput): Finding[] {
     );
   }
 
-  // STATIC001 has two halves on the same `origin file` target. The SRI half is head-only and has already run. The
-  // new-origin half needs a base: skipped, it could still fire for a script head loads from an origin the policy
-  // does not allow, so only a suppression matching such a script is left for the ratchet to judge.
+  // STATIC001 has a head-only half and a ratchet half. The SRI half has already run. The new-origin (`origin file`)
+  // and new-path (`url file`) halves need a base: skipped, they could still fire for a script head loads that the
+  // policy does not allow, so only a suppression matching such a script is left for the ratchet to judge.
   const awaitsRatchet = (s: Suppression): boolean =>
     RATCHET_RULES.has(s.rule) &&
-    (s.rule !== "STATIC001" || head.scriptOrigins.some((o) => !policy.allowedScriptOrigins.includes(o.origin) && globMatch(s.target, `${o.origin} ${o.file}`)));
+    (s.rule !== "STATIC001" ||
+      head.scriptOrigins.some((o) => !isAllowedScript(policy.allowedScriptOrigins, o) && (globMatch(s.target, `${o.origin} ${o.file}`) || globMatch(s.target, `${o.origin}${o.path} ${o.file}`))));
   // A probe suppression is judged by `rimlatch probe`, the only command that can produce its finding.
   applySuppressions(findings, policy, input.today, POLICY_FILE, (s) => !isProbeRule(s.rule) && (base !== null || !awaitsRatchet(s)));
 

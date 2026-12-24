@@ -32,6 +32,17 @@ const JSX_STRING = /^\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`)\s*$/;
 const SRI_TOKEN = /^(sha(?:256|384|512))-([A-Za-z0-9+/_-]+={0,2})(?:\?[\x21-\x7e]*)?$/;
 const SRI_BYTES: Record<string, number> = { sha256: 32, sha384: 48, sha512: 64 };
 const VERSION_PIN = /@v?\d|\/v?\d+\.\d+\.\d+(?:\/|$)/;
+/** A numeric character reference, whose `;` HTML does not require, or a named one with its `;`. */
+const CHARACTER_REFERENCE = /&(?:#(?:[xX]([0-9A-Fa-f]+)|([0-9]+));?|([A-Za-z][A-Za-z0-9]*);)/g;
+/** Every named character reference that stands for ASCII, which is all a URL's structure is made of, and the no-break space. */
+const NAMED_REFERENCES: Record<string, string> = {
+  Tab: "\t", NewLine: "\n", excl: "!", quot: '"', QUOT: '"', num: "#", dollar: "$", percnt: "%", amp: "&", AMP: "&",
+  apos: "'", lpar: "(", rpar: ")", ast: "*", midast: "*", plus: "+", comma: ",", period: ".", sol: "/", colon: ":",
+  semi: ";", lt: "<", LT: "<", equals: "=", gt: ">", GT: ">", quest: "?", commat: "@", lsqb: "[", lbrack: "[",
+  bsol: "\\", rsqb: "]", rbrack: "]", Hat: "^", lowbar: "_", UnderBar: "_", grave: "`", DiacriticalGrave: "`",
+  lcub: "{", lbrace: "{", verbar: "|", vert: "|", VerticalLine: "|", rcub: "}", rbrace: "}", fjlig: "fj",
+  nbsp: "\u00a0", NonBreakingSpace: "\u00a0",
+};
 const QUERY_STARTS = new Set(["from", "update", "delete"]);
 
 function parseCsp(value: string): Record<string, string[]> {
@@ -84,6 +95,20 @@ function hasDigestShape(integrity: string): boolean {
     const digest = match[2].replaceAll("-", "+").replaceAll("_", "/");
     const bytes = Buffer.from(digest, "base64");
     return bytes.length === SRI_BYTES[match[1]] && bytes.toString("base64") === digest;
+  });
+}
+
+/**
+ * An attribute value as the browser reads it: `&sol;`, `&#47;` and `&#x2f;` are all `/`, and `&period;&period;` is
+ * a `..` segment. One pass, as in HTML: `&amp;sol;` is the text `&sol;`. A named reference this does not know is
+ * left as written, and a script path still holding one is never matched against a path in `allowedScriptOrigins`.
+ */
+function decodeReferences(value: string): string {
+  if (!value.includes("&")) return value;
+  return value.replace(CHARACTER_REFERENCE, (whole: string, hex: string | undefined, decimal: string | undefined, name: string | undefined) => {
+    if (name !== undefined) return Object.hasOwn(NAMED_REFERENCES, name) ? NAMED_REFERENCES[name] : whole;
+    const code = hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(decimal ?? "", 10);
+    return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : "\ufffd";
   });
 }
 
@@ -159,11 +184,14 @@ function scanScripts(ctx: Ctx, file: string, text: string): void {
       }
       at = afterName;
       let value: string | null | undefined = "";
+      // Character references are decoded in an attribute's own text, quoted or bare; a `{"string"}` is JavaScript.
+      let markup = true;
       ATTRIBUTE_EQUALS.lastIndex = at;
       if (ATTRIBUTE_EQUALS.test(text)) {
         at = ATTRIBUTE_EQUALS.lastIndex;
         const first = text[at];
         if (braced && first === "{") {
+          markup = false;
           value = expression();
           if (value === undefined) break;
         } else if (first === '"' || first === "'") {
@@ -177,7 +205,8 @@ function scanScripts(ctx: Ctx, file: string, text: string): void {
         }
       }
       if (value === undefined) continue;
-      if (name === "src" && src === undefined) src = value === null ? null : value.trim();
+      // A URL parser drops ASCII tabs and newlines wherever they are, so `https&Tab;://` is `https://` to the browser.
+      if (name === "src" && src === undefined) src = value === null ? null : (markup ? decodeReferences(value) : value).trim().replace(/[\t\n\r]/g, "");
       if (name === "integrity" && integrity === undefined) integrity = value;
     }
     SCRIPT_OPEN.lastIndex = at;
@@ -185,7 +214,8 @@ function scanScripts(ctx: Ctx, file: string, text: string): void {
     const href = src.startsWith("//") ? `https:${src}` : src;
     if (!URL.canParse(href)) continue;
     const url = new URL(href);
-    ctx.scriptOrigins.push({ origin: url.origin, file, pinnedCdn: VERSION_PIN.test(url.pathname), hasSri: hasDigestShape(integrity ?? "") });
+    // `URL` has already resolved `.` and `..` segments, so the path is the one the browser requests.
+    ctx.scriptOrigins.push({ origin: url.origin, path: url.pathname, file, pinnedCdn: VERSION_PIN.test(url.pathname), hasSri: hasDigestShape(integrity ?? "") });
   }
 }
 

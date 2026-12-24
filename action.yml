@@ -42,8 +42,22 @@ inputs:
     description: >-
       Write the report as Markdown to this file (it is also added to the job summary). A relative path inside the
       workspace; absolute paths, `..`, newlines and symlinks (the file or a directory above it) are refused. Left
-      untouched when rimlatch exits 2.
+      untouched when the step exits 2.
     default: ""
+  sarif-output:
+    description: >-
+      Write the report as SARIF 2.1.0 to this file, for upload to code scanning. A relative path inside the
+      workspace, held to the same rules as markdown-output, and not the same file under another spelling (a name
+      differing only by case on a case-insensitive filesystem, a hard link). Left untouched when the step exits 2:
+      with both outputs set, either both files are replaced or neither is (should the Markdown file not go back
+      either, the copy taken of it is left beside it as `.rimlatch.*` and named in the log). rimlatch still runs
+      once, whatever outputs are asked for.
+    default: ""
+  fail-on-review:
+    description: >-
+      `true` fails the step (exit 1) when the report's status is `review`: no blocking finding, but at least one
+      for a human. The reports are written first. Exactly `true` or `false`.
+    default: "false"
 
 runs:
   using: composite
@@ -65,6 +79,8 @@ runs:
         RL_DIR: ${{ inputs.dir }}
         RL_BUILD: ${{ inputs.build }}
         RL_MARKDOWN: ${{ inputs.markdown-output }}
+        RL_SARIF: ${{ inputs.sarif-output }}
+        RL_FAIL_ON_REVIEW: ${{ inputs.fail-on-review }}
         RL_URL: ${{ inputs.url }}
         RL_POLICY: ${{ inputs.policy }}
         RL_TIMEOUT: ${{ inputs.timeout }}
@@ -114,9 +130,21 @@ runs:
           done
         }
 
+        # Leaves in $inside the report file that input $1 names with value $2: a path inside the workspace whose
+        # directory exists and which is a regular file or nothing yet.
+        report_file() {
+          inside_workspace "$1" "$2"
+          if [ ! -d "${inside%/*}" ]; then refuse "$1: parent directory does not exist"; fi
+          if [ -e "$inside" ] && [ ! -f "$inside" ]; then refuse "$1: not a regular file"; fi
+        }
+
         case "$RL_ALLOW_LOOPBACK" in
           false | true) ;;
           *) refuse "allow-loopback: must be true or false" ;;
+        esac
+        case "$RL_FAIL_ON_REVIEW" in
+          false | true) ;;
+          *) refuse "fail-on-review: must be true or false" ;;
         esac
         # Every value travels as --flag=value and the URL after --, so no input can be read as another option.
         if [ -n "$RL_URL" ]; then
@@ -141,45 +169,173 @@ runs:
           if [ -n "$RL_BASE" ]; then args+=(--base="$RL_BASE"); fi
           if [ -n "$RL_BUILD" ]; then args+=(--build="$RL_BUILD"); fi
         fi
-        target=""
+        markdown=""
+        sarif=""
         if [ -n "$RL_MARKDOWN" ]; then
-          inside_workspace markdown-output "$RL_MARKDOWN"
-          target=$inside
-          parent=${target%/*}
-          if [ ! -d "$parent" ]; then refuse "markdown-output: parent directory does not exist"; fi
-          if [ -e "$target" ] && [ ! -f "$target" ]; then refuse "markdown-output: not a regular file"; fi
+          report_file markdown-output "$RL_MARKDOWN"
+          markdown=$inside
+        fi
+        if [ -n "$RL_SARIF" ]; then
+          report_file sarif-output "$RL_SARIF"
+          sarif=$inside
+          if [ "$sarif" = "$markdown" ]; then refuse "sarif-output: must not be the markdown-output file"; fi
+          if [ -n "$markdown" ]; then
+            # Two spellings can name one file: reports/result.md and reports/RESULT.md on a case-insensitive
+            # filesystem, a Unicode-normalised name, a hard link. The filesystem is asked, not the strings: when
+            # the Markdown file does not exist yet it is created for the comparison and removed again. Exit 1 is
+            # the same file, anything else a file that could not be created.
+            same=0
+            node -e '
+              const fs = require("node:fs");
+              const [markdown, sarif] = process.argv.slice(1);
+              let created = false;
+              try {
+                fs.closeSync(fs.openSync(markdown, "wx"));
+                created = true;
+              } catch (err) {
+                if (err.code !== "EEXIST") process.exit(2);
+              }
+              let same = true;
+              try {
+                const a = fs.lstatSync(markdown, { bigint: true });
+                const b = fs.lstatSync(sarif, { bigint: true, throwIfNoEntry: false });
+                same = b !== undefined && a.dev === b.dev && a.ino === b.ino;
+              } finally {
+                if (created) fs.unlinkSync(markdown);
+              }
+              process.exit(same ? 1 : 0);
+            ' -- "$markdown" "$sarif" 2> /dev/null || same=$?
+            if [ "$same" -eq 1 ]; then refuse "sarif-output: must not be the markdown-output file"; fi
+            if [ "$same" -ne 0 ]; then refuse "markdown-output: cannot create the report file"; fi
+          fi
+        fi
+        # rimlatch runs once, whatever is asked for: probe must never request its target twice. SARIF beside the
+        # log's format, or a verdict to read, takes the JSON report, which the action's own formatter renders below.
+        structured=false
+        if [ -n "$sarif" ] || [ "$RL_FAIL_ON_REVIEW" = true ]; then
+          structured=true
+          args+=(--format=json)
+        elif [ -n "$markdown" ]; then
           args+=(--format=markdown)
         fi
         if [ -n "$RL_URL" ]; then args+=(-- "$RL_URL"); fi
+
+        # Every temporary file is made here, before rimlatch runs: one that cannot be made is refused like any other
+        # report path, and nothing is requested for a report that could not be written. A file that cannot be removed
+        # does not change the exit code.
+        json=""
+        markdown_tmp=""
+        sarif_tmp=""
+        markdown_backup=""
+        backed_up=false
+        cleanup() {
+          local file
+          for file in "$json" "$markdown_tmp" "$sarif_tmp" "$markdown_backup"; do
+            if [ -n "$file" ]; then rm -f -- "$file" || :; fi
+          done
+        }
+        trap cleanup EXIT
+        # Each report is written beside its target and renamed over it, so a symlink planted in between is replaced, not followed.
+        if [ -n "$markdown" ]; then
+          markdown_tmp=$(mktemp -- "${markdown%/*}/.rimlatch.XXXXXX" 2> /dev/null) || refuse "markdown-output: cannot create a temporary file"
+          # Two reports are a pair: this holds the Markdown file already there until the SARIF one is in place too.
+          if [ -n "$sarif" ]; then
+            markdown_backup=$(mktemp -- "${markdown%/*}/.rimlatch.XXXXXX" 2> /dev/null) || refuse "markdown-output: cannot create a temporary file"
+          fi
+        fi
+        if [ -n "$sarif" ]; then
+          sarif_tmp=$(mktemp -- "${sarif%/*}/.rimlatch.XXXXXX" 2> /dev/null) || refuse "sarif-output: cannot create a temporary file"
+        fi
+        if [ "$structured" = true ]; then
+          json=$(mktemp -- "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/rimlatch.XXXXXX" 2> /dev/null) || refuse "cannot create a temporary file for the JSON report"
+        fi
 
         # What the CLI prints is untrusted: URLs, policy paths, findings, suppression reasons. Workflow commands are
         # stopped for all of it under a token no output can guess, and resumed however the step ends. stderr joins
         # stdout so the runner reads one ordered stream, where the resuming line cannot overtake an error message.
         token=$(node -e 'process.stdout.write(require("node:crypto").randomBytes(16).toString("hex"))')
-        report=""
-        trap 'if [ -n "$report" ]; then rm -f -- "$report"; fi; echo "::$token::"' EXIT
+        trap 'cleanup; echo "::$token::"' EXIT
         echo "::stop-commands::$token"
         exec 2>&1
 
         status=0
-        if [ -z "$target" ]; then
+        if [ "$structured" = false ] && [ -z "$markdown" ]; then
           node "$cli" "${args[@]}" || status=$?
           exit "$status"
         fi
-        # Written beside the target and renamed over it, so a symlink planted in between is replaced, not followed.
-        report=$(mktemp -- "$parent/.rimlatch.XXXXXX")
-        node "$cli" "${args[@]}" > "$report" || status=$?
-        # Exit 2 is no report at all: the file already there and the job summary are left as they were.
-        if [ "$status" -le 1 ]; then
-          # Opened before the rename, so the log and the summary get the bytes the CLI wrote whatever the path names next.
-          exec 3< "$report" 4< "$report"
-          # fs.renameSync replaces a regular file or a symlink and fails on a directory, as GNU `mv -T` does; BSD mv has no -T.
-          node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' -- "$report" "$target" 2> /dev/null || {
-            echo "rimlatch: markdown-output: cannot replace the report file"
+        verdict=""
+        if [ "$structured" = true ]; then
+          node "$cli" "${args[@]}" > "$json" || status=$?
+          # Exit 2 is no report at all: the files already there and the job summary are left as they were.
+          if [ "$status" -gt 1 ]; then exit "$status"; fi
+          # One JSON report, rendered by the formatter of the pinned CLI: Markdown and SARIF to their temporary
+          # files, the text report (when no Markdown is asked for) to stderr, which is the log, and the report's
+          # status to stdout.
+          verdict=$(node -e '
+            const fs = require("node:fs");
+            const { pathToFileURL } = require("node:url");
+            const [format, json, markdown, sarif] = process.argv.slice(1);
+            import(pathToFileURL(format).href).then(({ formatReport }) => {
+              const report = JSON.parse(fs.readFileSync(json, "utf8"));
+              if (markdown) fs.writeFileSync(markdown, formatReport(report, "markdown"));
+              else process.stderr.write(formatReport(report, "text"));
+              if (sarif) fs.writeFileSync(sarif, formatReport(report, "sarif"));
+              process.stdout.write(String(report.status));
+            }).catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          ' -- "$GITHUB_ACTION_PATH/dist/src/format.js" "$json" "$markdown_tmp" "$sarif_tmp") || {
+            echo "rimlatch: cannot render the report"
             exit 2
           }
-          report=""
+        else
+          node "$cli" "${args[@]}" > "$markdown_tmp" || status=$?
+          if [ "$status" -gt 1 ]; then exit "$status"; fi
+        fi
+        # fs.renameSync replaces a regular file or a symlink and fails on a directory, as GNU `mv -T` does; BSD mv has no -T.
+        replace() {
+          node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' -- "$1" "$2" 2> /dev/null
+        }
+        cannot_replace() {
+          echo "rimlatch: $1: cannot replace the report file"
+          exit 2
+        }
+        if [ -n "$markdown" ]; then
+          # Opened before the rename, so the log and the summary get the bytes written here whatever the path names next.
+          exec 3< "$markdown_tmp" 4< "$markdown_tmp"
+          # Two reports are a pair: the Markdown file already there is kept beside it until the SARIF one is in place too.
+          if [ -n "$sarif" ] && [ -f "$markdown" ]; then
+            cp -p -- "$markdown" "$markdown_backup" || cannot_replace markdown-output
+            backed_up=true
+          fi
+          replace "$markdown_tmp" "$markdown" || cannot_replace markdown-output
+          markdown_tmp=""
+        fi
+        if [ -n "$sarif" ]; then
+          if ! replace "$sarif_tmp" "$sarif"; then
+            # Exit 2 leaves no half of the pair: the Markdown file goes back to what it was, or away if it was not there.
+            if [ "$backed_up" = true ]; then
+              # A copy that cannot be put back is all that is left of the file it was taken from: it stays on disk,
+              # out of the EXIT trap's reach, and is named here by the characters mktemp gave it, nothing of an input.
+              if ! replace "$markdown_backup" "$markdown"; then
+                echo "rimlatch: markdown-output: cannot put the report file back; the one that was there is kept beside it as ${markdown_backup##*/}"
+              fi
+              markdown_backup=""
+            elif [ -n "$markdown" ]; then
+              rm -f -- "$markdown" || echo "rimlatch: markdown-output: cannot remove the report file"
+            fi
+            cannot_replace sarif-output
+          fi
+          sarif_tmp=""
+        fi
+        if [ -n "$markdown" ]; then
           cat <&3
           cat <&4 >> "$GITHUB_STEP_SUMMARY"
+        fi
+        # The CLI's own exit code is untouched: a review-only report is still its exit 0. This is the action's verdict.
+        if [ "$status" -eq 0 ] && [ "$RL_FAIL_ON_REVIEW" = true ] && [ "$verdict" = review ]; then
+          echo "rimlatch: fail-on-review: the report has findings for review"
+          exit 1
         fi
         exit "$status"

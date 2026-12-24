@@ -1,4 +1,4 @@
-export type Adapter = "nextjs" | "astro" | "cloudflare-worker";
+export type Adapter = "nextjs" | "astro" | "cloudflare-worker" | "cloudflare-pages";
 export type Severity = "block" | "review";
 
 export interface Guard {
@@ -45,6 +45,8 @@ export interface HeaderRule {
 
 export interface ScriptOrigin {
   origin: string;
+  /** The script URL's normalised pathname, without query string or fragment. */
+  path: string;
   file: string;
   pinnedCdn: boolean;
   hasSri: boolean;
@@ -56,7 +58,7 @@ export interface TenantCount {
 }
 
 export interface RimLatch {
-  schemaVersion: 1;
+  schemaVersion: 2;
   adapters: Adapter[];
   entries: SurfaceEntry[];
   proxies: ProxyMatcher[];
