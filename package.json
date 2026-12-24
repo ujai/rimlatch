@@ -1,6 +1,6 @@
 {
   "name": "rimlatch",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Attack-surface lockfile and security regression gate for TypeScript & Cloudflare web apps.",
   "license": "MIT",
   "repository": {

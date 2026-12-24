@@ -1,5 +1,5 @@
 name: rimlatch
-description: Attack-surface lockfile and security regression gate for TypeScript & Cloudflare web apps, plus a passive probe of a deployed URL.
+description: Attack-surface lockfile and security regression gate for TypeScript & Cloudflare apps, plus a passive deployed-URL probe.
 branding:
   icon: lock
   color: orange
