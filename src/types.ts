@@ -86,10 +86,29 @@ export interface SurfacePolicy {
   allowedScriptOrigins?: string[];
   maxSuppressionDays?: number;
   suppressions: Suppression[];
+  /** Read by `rimlatch probe` only; `snapshot` and `check` ignore it. */
+  probe?: ProbePolicy;
 }
 
-/** A policy with every optional field defaulted. */
-export type ResolvedPolicy = Required<SurfacePolicy>;
+/** The policy's `probe` section: deterministic assertions about a deployed URL. */
+export interface ProbePolicy {
+  /** Smallest acceptable `Strict-Transport-Security` max-age in seconds. */
+  minHstsMaxAge?: number;
+  requireCsp?: boolean;
+  requireHsts?: boolean;
+  requirePermissionsPolicy?: boolean;
+  /** Request `/.env`, `/.git/HEAD` and the landing page's sourcemaps. */
+  checkSensitivePaths?: boolean;
+  checkCors?: boolean;
+  checkCookies?: boolean;
+  /** URL path globs (`*` only) the sensitive-path check never requests. */
+  ignorePaths?: string[];
+}
+
+export type ResolvedProbePolicy = Required<ProbePolicy>;
+
+/** The offline policy (`snapshot`, `check`) with every optional field defaulted. */
+export type ResolvedPolicy = Required<Omit<SurfacePolicy, "probe">>;
 
 export interface Finding {
   rule: string;
@@ -105,5 +124,7 @@ export interface Report {
   base: string | null;
   /** False when no base lockfile was available, so base-vs-head rules were skipped. */
   ratchet: boolean;
+  /** Present on a `rimlatch probe` report only: the URL asked for and where its redirects landed, without query strings. */
+  probe?: { url: string; finalUrl: string };
   findings: Finding[];
 }

@@ -6,9 +6,10 @@ Use these terms verbatim in code, docs, findings and reviews. Aliases in the rig
 | --- | --- | --- |
 | **surface** | Everything an outside caller can reach or read: entries, proxies, Worker configs, headers, public env keys, script origins. | "API", "endpoints" |
 | **lock** / **lockfile** | `rimlatch.lock.json`: the committed, canonical snapshot of the surface. A pure function of the tracked files. | "manifest", "baseline file" |
-| **policy** | `rimlatch.policy.json`: the human-owned declarations the extractors and rules read (symbols, public routes, allowlists, suppressions). | "config", "settings" |
+| **policy** | `rimlatch.policy.json`: the human-owned declarations the extractors and rules read (symbols, public routes, allowlists, suppressions, and the `probe` section that only **probe** reads). | "config", "settings" |
 | **snapshot** | Writing the lock from a fresh extraction (`rimlatch snapshot`). | "generate", "scan" |
 | **check** | Re-extracting head, comparing with the committed lock and the base ref, running every rule (`rimlatch check`). | "audit", "lint" |
+| **probe** | Passively requesting a deployed URL (`rimlatch probe <url>`): `GET` only, behind the SSRF guard, reporting `PROBE*` findings. The one command that uses the network; it never reads or writes the lock. | "scan", "pentest", "crawl" |
 | **head** | The working tree being checked. | "current", "new" |
 | **base** | The git ref (`--base`) whose committed lock and policy head is compared against. | "old", "main" |
 | **ratchet** | The base-versus-head comparison: the surface may tighten freely, but loosening is a finding. Skipped when base has no lock. | "diff", "drift detection" |
