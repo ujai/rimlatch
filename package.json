@@ -1,0 +1,35 @@
+{
+  "name": "rimlatch",
+  "version": "0.1.0",
+  "description": "Attack-surface lockfile and security regression gate for TypeScript & Cloudflare web apps.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "rimlatch": "./dist/src/cli.js"
+  },
+  "exports": {
+    ".": "./dist/src/index.js"
+  },
+  "files": [
+    "dist/src",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.12.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "smol-toml": "^1.3.4",
+    "typescript": "^5.8.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0"
+  }
+}
