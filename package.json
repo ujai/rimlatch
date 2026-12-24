@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "Attack-surface lockfile and security regression gate for TypeScript & Cloudflare web apps.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ujai/rimlatch.git"
+  },
+  "homepage": "https://github.com/ujai/rimlatch#readme",
+  "bugs": {
+    "url": "https://github.com/ujai/rimlatch/issues"
+  },
   "type": "module",
   "bin": {
     "rimlatch": "./dist/src/cli.js"
