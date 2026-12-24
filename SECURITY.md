@@ -18,7 +18,7 @@ Reports are read and answered through the advisory itself. This is a small proje
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x`, and the `v0` Action tag that follows it | Yes: fixes go into the next `0.1.x` release |
+| `0.2.x`, and the `v0` Action tag that follows it | Yes: fixes go into the next `0.2.x` release |
 | Anything older | No |
 
 ## In scope
