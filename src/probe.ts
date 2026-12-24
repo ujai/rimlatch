@@ -317,17 +317,21 @@ export async function probe(options: ProbeOptions): Promise<Report> {
   const siblings = new AbortController();
   const get = async (url: URL, extraHeaders: Record<string, string> = {}, wantBody = true): Promise<Fetched> => {
     // The deadline starts before resolution and is the one clock for everything that follows.
-    const deadline = AbortSignal.timeout(timeout);
-    const signal = AbortSignal.any([deadline, siblings.signal]);
+    // A ref'd timer (cleared on settle) keeps Node 20's event loop alive if a lookup stalls.
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), timeout);
+    const signal = AbortSignal.any([deadline.signal, siblings.signal]);
     try {
       const addresses = await assertProbeTarget(url, target, signal);
       const headers = { accept: "*/*", "accept-encoding": "identity", "user-agent": `rimlatch/${VERSION}`, ...extraHeaders };
       return { url, ...(await transport({ url, addresses, headers, signal, maxBytes, wantBody })) };
     } catch (err) {
       if (err instanceof ConfigError) throw err;
-      if (deadline.aborted) throw new ConfigError(`${display(url)}: timed out after ${timeout}ms`);
+      if (deadline.signal.aborted) throw new ConfigError(`${display(url)}: timed out after ${timeout}ms`);
       const error = err as NodeJS.ErrnoException & { cause?: { code?: string } };
       throw new ConfigError(`${display(url)}: cannot reach (${error.cause?.code ?? error.code ?? error.message})`);
+    } finally {
+      clearTimeout(timer);
     }
   };
 
