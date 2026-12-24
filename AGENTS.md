@@ -26,6 +26,7 @@ Attack-surface lockfile and security regression gate for TypeScript & Cloudflare
 - `src/probe.ts`, `src/ssrf.ts` — the `probe` command: requests and `PROBE*` checks, and the address guard every request passes first.
 - `test/regressions.test.ts` — the R1–R5 acceptance suite. Each case must exit `1` on the bad diff and `0` on the fix, in a real temporary git repository.
 - `test/probe.test.ts` — the `probe` suite. Loopback `node:http` servers only (`--allow-loopback`); a test must never reach an external host.
+- `test/action.test.ts` — runs the `run:` script of `action.yml` itself under `bash`, in `check` and `probe` mode. Loopback only, as above. Inputs reach that script through `env: RL_*`, never `${{ }}` inside `run:`.
 
 ## Changing behaviour
 

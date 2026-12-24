@@ -1,23 +1,47 @@
 name: rimlatch
-description: Attack-surface lockfile and security regression gate for TypeScript & Cloudflare web apps.
+description: Attack-surface lockfile and security regression gate for TypeScript & Cloudflare web apps, plus a passive probe of a deployed URL.
 branding:
   icon: lock
   color: orange
 
 inputs:
   base:
-    description: Git ref to ratchet against. Defaults to the pull request's base branch; empty skips the ratchet.
+    description: Git ref to ratchet against. Defaults to the pull request's base branch; empty skips the ratchet. Ignored when url is set.
     default: ${{ github.base_ref && format('origin/{0}', github.base_ref) || '' }}
   dir:
-    description: Project directory to check.
+    description: >-
+      Project directory to check. With url, probe looks here for rimlatch.policy.json unless policy is set.
+      With url, dir must be relative to the workspace and contain no `..`, newlines or symlinks.
     default: .
   build:
-    description: Public build output directory to scan for sourcemaps and private env keys (relative to dir).
+    description: Public build output directory to scan for sourcemaps and private env keys (relative to dir). Refused with url.
     default: ""
+  url:
+    description: >-
+      Deployed URL to probe. When set, the action runs `rimlatch probe` instead of `rimlatch check`: the one mode
+      that uses the network.
+    default: ""
+  policy:
+    description: >-
+      Policy file for probe, instead of the one in dir. Needs url. A relative path inside the workspace; absolute
+      paths, `..`, newlines and symlinks (the file or a directory above it) are refused.
+    default: ""
+  timeout:
+    description: Deadline for each probe request, in milliseconds. Needs url.
+    default: ""
+  max-bytes:
+    description: Bytes read from each probe response body. Needs url.
+    default: ""
+  allow-loopback:
+    description: >-
+      `true` lets probe request a loopback address, for a server the job started on the runner. Needs url. Exactly
+      `true` or `false`. Private addresses cannot be opened from the action.
+    default: "false"
   markdown-output:
     description: >-
       Write the report as Markdown to this file (it is also added to the job summary). A relative path inside the
-      workspace; absolute paths, `..` and symlinks are refused.
+      workspace; absolute paths, `..`, newlines and symlinks (the file or a directory above it) are refused. Left
+      untouched when rimlatch exits 2.
     default: ""
 
 runs:
@@ -33,46 +57,111 @@ runs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm run build
         fi
-    - name: rimlatch check
+    - name: rimlatch check or probe
       shell: bash
       env:
         RL_BASE: ${{ inputs.base }}
         RL_DIR: ${{ inputs.dir }}
         RL_BUILD: ${{ inputs.build }}
         RL_MARKDOWN: ${{ inputs.markdown-output }}
+        RL_URL: ${{ inputs.url }}
+        RL_POLICY: ${{ inputs.policy }}
+        RL_TIMEOUT: ${{ inputs.timeout }}
+        RL_MAX_BYTES: ${{ inputs.max-bytes }}
+        RL_ALLOW_LOOPBACK: ${{ inputs.allow-loopback }}
       run: |
         set -euo pipefail
         cli="$GITHUB_ACTION_PATH/dist/src/cli.js"
-        args=(check --dir "$RL_DIR")
-        if [ -n "$RL_BASE" ]; then args+=(--base "$RL_BASE"); fi
-        if [ -n "$RL_BUILD" ]; then args+=(--build "$RL_BUILD"); fi
-        if [ -z "$RL_MARKDOWN" ]; then
-          exec node "$cli" "${args[@]}"
+        # Only ever called with a fixed message: no input value, path or CLI output is put into a workflow command.
+        refuse() { echo "::error::$1" >&2; exit 2; }
+
+        # Read up to a NUL: $(...) strips trailing newlines, and the path left over can name another directory.
+        IFS= read -r -d "" workspace < <(realpath -ze -- "$GITHUB_WORKSPACE") || refuse "GITHUB_WORKSPACE: not an existing directory"
+        # The CLI resolves dir and policy against the working directory, so the paths are checked in that same one.
+        cd -- "$workspace"
+
+        # Leaves in $inside the workspace path that input $1 names with value $2, refused unless it is certain to lie
+        # in the workspace: relative, no newline, no .. and no symlink at any component, the last one included.
+        # The workspace is trusted to hold still while this step runs: a process of the same job that swaps a
+        # checked directory for a symlink afterwards is not defended against.
+        inside_workspace() {
+          local part parts
+          case "$2" in
+            /*) refuse "$1: must be relative to the workspace" ;;
+            *$'\n'*) refuse "$1: must not contain a newline" ;;
+          esac
+          case "/$2/" in
+            */../*) refuse "$1: must not contain .." ;;
+          esac
+          inside=$workspace
+          IFS=/ read -r -a parts <<< "$2"
+          for part in "${parts[@]}"; do
+            case "$part" in
+              "" | .) continue ;;
+            esac
+            inside="$inside/$part"
+            if [ -L "$inside" ]; then refuse "$1: refusing to follow a symlink"; fi
+          done
+        }
+
+        case "$RL_ALLOW_LOOPBACK" in
+          false | true) ;;
+          *) refuse "allow-loopback: must be true or false" ;;
+        esac
+        # Every value travels as --flag=value and the URL after --, so no input can be read as another option.
+        if [ -n "$RL_URL" ]; then
+          # base is not passed on: it defaults to the pull request's base branch, which probe never reads.
+          if [ -n "$RL_BUILD" ]; then refuse "build: only check scans a build directory; remove build or url"; fi
+          inside_workspace dir "$RL_DIR"
+          args=(probe --dir="$RL_DIR")
+          if [ -n "$RL_POLICY" ]; then
+            inside_workspace policy "$RL_POLICY"
+            args+=(--policy="$RL_POLICY")
+          fi
+          if [ -n "$RL_TIMEOUT" ]; then args+=(--timeout="$RL_TIMEOUT"); fi
+          if [ -n "$RL_MAX_BYTES" ]; then args+=(--max-bytes="$RL_MAX_BYTES"); fi
+          if [ "$RL_ALLOW_LOOPBACK" = true ]; then args+=(--allow-loopback); fi
+        else
+          if [ -n "$RL_POLICY" ]; then refuse "policy: only probe takes it; set url as well"; fi
+          if [ -n "$RL_TIMEOUT" ]; then refuse "timeout: only probe takes it; set url as well"; fi
+          if [ -n "$RL_MAX_BYTES" ]; then refuse "max-bytes: only probe takes it; set url as well"; fi
+          if [ "$RL_ALLOW_LOOPBACK" = true ]; then refuse "allow-loopback: only probe takes it; set url as well"; fi
+          args=(check --dir="$RL_DIR")
+          if [ -n "$RL_BASE" ]; then args+=(--base="$RL_BASE"); fi
+          if [ -n "$RL_BUILD" ]; then args+=(--build="$RL_BUILD"); fi
         fi
+        target=""
+        if [ -n "$RL_MARKDOWN" ]; then
+          inside_workspace markdown-output "$RL_MARKDOWN"
+          target=$inside
+          parent=${target%/*}
+          if [ ! -d "$parent" ]; then refuse "markdown-output: parent directory does not exist"; fi
+          if [ -e "$target" ] && [ ! -f "$target" ]; then refuse "markdown-output: not a regular file"; fi
+          args+=(--format=markdown)
+        fi
+        if [ -n "$RL_URL" ]; then args+=(-- "$RL_URL"); fi
 
-        refuse() { echo "::error::markdown-output: $1" >&2; exit 2; }
-        case "$RL_MARKDOWN" in
-          /*) refuse "must be relative to the workspace" ;;
-        esac
-        case "/$RL_MARKDOWN/" in
-          */../*) refuse "must not contain .." ;;
-        esac
-        workspace=$(realpath -e -- "$GITHUB_WORKSPACE")
-        target="$workspace/$RL_MARKDOWN"
-        parent=$(realpath -e -- "$(dirname -- "$target")") || refuse "parent directory does not exist"
-        case "$parent/" in
-          "$workspace/"*) ;;
-          *) refuse "resolves outside the workspace" ;;
-        esac
-        target="$parent/$(basename -- "$target")"
-        if [ -L "$target" ]; then refuse "refusing to write through a symlink"; fi
-        if [ -e "$target" ] && [ ! -f "$target" ]; then refuse "not a regular file"; fi
+        # What the CLI prints is untrusted: URLs, policy paths, findings, suppression reasons. Workflow commands are
+        # stopped for all of it under a token no output can guess, and resumed however the step ends. stderr joins
+        # stdout so the runner reads one ordered stream, where the resuming line cannot overtake an error message.
+        token=$(node -e 'process.stdout.write(require("node:crypto").randomBytes(16).toString("hex"))')
+        report=""
+        trap 'if [ -n "$report" ]; then rm -f -- "$report"; fi; echo "::$token::"' EXIT
+        echo "::stop-commands::$token"
+        exec 2>&1
 
+        status=0
+        if [ -z "$target" ]; then
+          node "$cli" "${args[@]}" || status=$?
+          exit "$status"
+        fi
         # Written beside the target and renamed over it, so a symlink planted in between is replaced, not followed.
         report=$(mktemp -- "$parent/.rimlatch.XXXXXX")
-        status=0
-        node "$cli" "${args[@]}" --format markdown > "$report" || status=$?
-        cat -- "$report"
-        cat -- "$report" >> "$GITHUB_STEP_SUMMARY"
-        mv -fT -- "$report" "$target"
+        node "$cli" "${args[@]}" > "$report" || status=$?
+        # Exit 2 is no report at all: the file already there and the job summary are left as they were.
+        if [ "$status" -le 1 ]; then
+          cat -- "$report"
+          cat -- "$report" >> "$GITHUB_STEP_SUMMARY"
+          mv -fT -- "$report" "$target"
+        fi
         exit "$status"

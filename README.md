@@ -67,7 +67,40 @@ rimlatch never follows symlinks. A symlinked `rimlatch.lock.json` or `rimlatch.p
     markdown-output: rimlatch.md   # optional; also written to the job summary
 ```
 
-The action runs its own CLI at the ref you pin, never an executable named by the workflow or the checked-out project. On first use it installs its two dependencies from its own `package-lock.json` with scripts disabled; the check itself is offline. `markdown-output` must be a relative path inside the workspace. `--format sarif` output can be uploaded to code scanning.
+The action runs its own CLI at the ref you pin, never an executable named by the workflow or the checked-out project. On first use it installs its two dependencies from its own `package-lock.json` with scripts disabled; the check itself is offline. `--format sarif` output can be uploaded to code scanning.
+
+`markdown-output` must be a relative path inside the workspace: an absolute path, `..`, a newline, or a symlink at the file or at any directory above it exits `2` before the CLI runs. The file is written only when rimlatch exits `0` or `1`; on exit `2` an existing file and the job summary are left untouched. The action assumes nothing else in the job rewrites the workspace while its step runs.
+
+What the CLI prints (URLs, policy paths, findings, suppression reasons) is not trusted to stay out of the runner's way: the action stops [workflow commands](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#stopping-and-starting-workflow-commands) under a fresh random token before running it and resumes them when the step ends, so a line such as `::error::` in that output is logged as text. The CLI's stderr is logged on the step's stdout for the same reason.
+
+Setting `url` makes the action run `probe` instead of `check`, in a step of its own or in a workflow that runs after a deploy:
+
+```yaml
+- uses: actions/checkout@v7          # only needed for a policy file
+  with:
+    persist-credentials: false
+- uses: ujai/rimlatch@v0
+  with:
+    url: https://staging.example.com
+    policy: probe/staging.policy.json      # optional; default is rimlatch.policy.json in `dir`
+    timeout: 5000                          # optional; ms per request
+    max-bytes: 131072                      # optional; bytes read per body
+    markdown-output: rimlatch-probe.md     # optional; also written to the job summary
+```
+
+| Input | In `probe` mode |
+| --- | --- |
+| `url` | The deployed URL. Non-empty selects `probe`; empty (the default) selects `check`. |
+| `policy` | `--policy`: the policy file to read. A relative path inside the workspace, held to the same rules as `markdown-output`. |
+| `timeout` | `--timeout`, in milliseconds. |
+| `max-bytes` | `--max-bytes`. |
+| `allow-loopback` | `true` passes `--allow-loopback`, for a server the job started on the runner. Default `false`; any other value, the empty string included, exits `2`. |
+| `dir` | `--dir`: where probe looks for `rimlatch.policy.json` when `policy` is empty. A relative path inside the workspace, held to the same rules as `policy` and `markdown-output`. |
+| `markdown-output` | As for `check`: the Markdown report goes to the file, the job log and the job summary, and the exit code is kept. A target that is refused, unreachable or timed out exits `2` and writes none of them. |
+
+`base` is ignored in `probe` mode and `build` is refused. Without `url`, setting `policy`, `timeout`, `max-bytes` or `allow-loopback: true` exits `2`, as does an `allow-loopback` that is not exactly `true` or `false`. Every input reaches the CLI as a single `--flag=value` and the URL after `--`, so a value that starts with `-` is never read as an option.
+
+`allow-private` is intentionally not an input: a workflow cannot point the action at a private address. To probe one from a self-hosted runner, call `rimlatch probe --allow-private` yourself.
 
 ## What goes in the lock
 
