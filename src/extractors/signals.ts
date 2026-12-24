@@ -7,14 +7,18 @@ import { CODE, type Ctx } from "./shared.js";
 
 const SOURCE = /\.(?:[cm]?[jt]sx?|astro)$/;
 const MARKUP = /\.(?:html?|astro|[jt]sx)$/;
-const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
-/** Test code never reaches the client bundle: a fixture naming a secret-shaped public key exposes nothing. */
-const TEST_PATH = /(?:^|\/)(?:tests?|e2e)\/|\.(?:test|spec)\.[^/]+$/;
+const TEST_PATH = /(?:^|\/)(tests?|e2e|app|pages)\//;
+function isTest(file: string): boolean {
+  if (/\.(?:test|spec)\.[^/]+$/.test(file)) return true;
+  const first = TEST_PATH.exec(file)?.[1];
+  return first !== undefined && first !== "app" && first !== "pages";
+}
 /** `NEXT_PUBLIC_*` anywhere; bare `PUBLIC_*` only as an env read, so constants like `PUBLIC_ROUTES` do not count. */
-const PUBLIC_ENV = /(?<![A-Za-z0-9_])NEXT_PUBLIC_[A-Z0-9_]+|(?<=\benv(?:\.|\?\.|\[["']))PUBLIC_[A-Z0-9_]+/g;
-const ENV_READ = /(?:process\.env|import\.meta\.env)\.([A-Z][A-Z0-9_]*)/g;
+const PUBLIC_ENV = /(?<!\w)NEXT_PUBLIC_\w+|(?<=\benv(?:\.|\?\.|\[["']))PUBLIC_\w+/g;
+const ENV_READ = /(?:process\.env|import\.meta\.env)\.([A-Za-z]\w*)/g;
 const SCRIPT_TAG = /<script\b([^>]*)>/gi;
-const SCRIPT_SRC = /\bsrc=\{?["'`](https?:\/\/[^"'`\s]+)/i;
+const ATTRIBUTE = /[\s/]*([^\s"'<>=/]+)(?:\s*=\s*\{?\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`|([^\s]+)))?/gy;
+const SRI = /(?:^|\s)sha(?:256|384|512)-[A-Za-z0-9+/_-]+=*(?:\s|$)/;
 const VERSION_PIN = /@v?\d|\/v?\d+\.\d+\.\d+(?:\/|$)/;
 const QUERY_STARTS = new Set(["from", "update", "delete"]);
 
@@ -57,15 +61,32 @@ function parseHeadersFile(file: string, text: string): HeaderRule[] {
 
 function scanScripts(ctx: Ctx, file: string, text: string): void {
   for (const tag of text.matchAll(SCRIPT_TAG)) {
-    const src = SCRIPT_SRC.exec(tag[1])?.[1];
-    if (!src || !URL.canParse(src)) continue;
-    const url = new URL(src);
-    ctx.scriptOrigins.push({ origin: url.origin, file, pinnedCdn: VERSION_PIN.test(url.pathname), hasSri: /\bintegrity=/i.test(tag[1]) });
+    const attrs = tag[1];
+    let src: string | undefined;
+    let integrity: string | undefined;
+    for (let at = 0; at < attrs.length; ) {
+      ATTRIBUTE.lastIndex = at;
+      const match = ATTRIBUTE.exec(attrs);
+      if (match === null) {
+        at++;
+        continue;
+      }
+      at = ATTRIBUTE.lastIndex;
+      const [, key, double, single, template, bare] = match;
+      const value = double ?? single ?? template ?? bare ?? "";
+      if (key.toLowerCase() === "src") src ??= value.trim();
+      if (key.toLowerCase() === "integrity") integrity ??= value;
+    }
+    if (!src || !/^(?:https?:)?\/\//i.test(src)) continue;
+    const href = src.startsWith("//") ? `https:${src}` : src;
+    if (!URL.canParse(href)) continue;
+    const url = new URL(href);
+    ctx.scriptOrigins.push({ origin: url.origin, file, pinnedCdn: VERSION_PIN.test(url.pathname), hasSri: SRI.test(integrity ?? "") });
   }
 }
 
 /**
- * Counts Drizzle query chains on tenant tables under `src/`, split by whether a `.where(...)` in the chain
+ * Counts Drizzle query chains on tenant tables, split by whether a `.where(...)` in the chain
  * mentions an owner column. Purely syntactic: it proves a predicate is present, not that it is correct.
  */
 function tenantQueries(ctx: Ctx): Record<string, TenantCount> | undefined {
@@ -74,14 +95,14 @@ function tenantQueries(ctx: Ctx): Record<string, TenantCount> | undefined {
   const owners = new Set(ctx.policy.tenantOwnerColumns);
   const counts: Record<string, TenantCount> = Object.fromEntries(tables.map((t) => [t, { scoped: 0, unscoped: 0 }]));
   for (const file of ctx.repo.files) {
-    if (!/(?:^|\/)src\//.test(file) || !CODE.test(file) || TEST_FILE.test(file)) continue;
+    if (!CODE.test(file) || isTest(file)) continue;
     const text = ctx.repo.read(file);
     if (!tables.some((t) => text.includes(t))) continue;
     walk(ctx.sf(file), (node) => {
       if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return;
       if (!QUERY_STARTS.has(node.expression.name.text) || node.arguments.length === 0) return;
       const table = dottedName(node.arguments[0])?.split(".").pop();
-      if (table === undefined || !(table in counts)) return;
+      if (table === undefined || !Object.hasOwn(counts, table)) return;
       let scoped = false;
       for (let link: ts.Node = node; ts.isPropertyAccessExpression(link.parent) && ts.isCallExpression(link.parent.parent); link = link.parent.parent) {
         if (link.parent.name.text !== "where") continue;
@@ -104,7 +125,7 @@ export function extractSignals(ctx: Ctx): { tenantQueries?: Record<string, Tenan
     if (/(?:^|\/)_headers$/.test(file)) ctx.headers.push(...parseHeadersFile(file, ctx.repo.read(file)));
     if (SOURCE.test(file)) {
       const text = ctx.repo.read(file);
-      if (!TEST_PATH.test(file)) for (const match of text.matchAll(PUBLIC_ENV)) ctx.publicEnvKeys.add(match[0]);
+      if (!isTest(file)) for (const match of text.matchAll(PUBLIC_ENV)) ctx.publicEnvKeys.add(match[0]);
       for (const match of text.matchAll(ENV_READ)) {
         if (!/^(?:NEXT_)?PUBLIC_/.test(match[1]) && isSecretShaped(match[1])) privateEnvKeys.add(match[1]);
       }

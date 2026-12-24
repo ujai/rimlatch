@@ -32,14 +32,17 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
   });
 }
 
-function classifyV4(a: number, b: number): AddressClass {
+function classifyV4(a: number, b: number, c: number): AddressClass {
   if (a === 127) return "loopback";
   if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return "private";
   const reserved =
     a === 0 || // unspecified, "this network"
     (a === 169 && b === 254) || // link-local, cloud metadata
     (a === 100 && b >= 64 && b <= 127) || // CGNAT
-    (a === 192 && b === 0) || // IETF protocol assignments, documentation
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 88 && c === 99) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
     (a === 198 && (b === 18 || b === 19)) || // benchmarking
     a >= 224; // multicast, reserved, broadcast
   return reserved ? "reserved" : "public";
@@ -61,16 +64,20 @@ function groups(ip: string): number[] {
 }
 
 function classifyV6(g: number[]): AddressClass {
-  const embedded = (): AddressClass => classifyV4(g[6] >> 8, g[6] & 0xff);
+  const embedded = (i: number): AddressClass => classifyV4(g[i] >> 8, g[i] & 0xff, g[i + 1] >> 8);
   const leadingZeros = g.findIndex((v) => v !== 0);
   if (leadingZeros === -1) return "reserved"; // ::
   if (leadingZeros === 7 && g[7] === 1) return "loopback"; // ::1
-  // An IPv4 address in IPv6 clothing is judged as the IPv4 address it reaches:
-  // mapped (::ffff:a.b.c.d), compatible (::a.b.c.d) and NAT64 (64:ff9b::a.b.c.d).
-  if ((leadingZeros === 5 && g[5] === 0xffff) || leadingZeros >= 6) return embedded();
-  if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((v) => v === 0)) return embedded();
-  if ((g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfec0) return "private"; // unique-local, site-local
-  if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xff00) === 0xff00) return "reserved"; // link-local, multicast
+  if (leadingZeros >= 6 || (leadingZeros === 5 && g[5] === 0xffff)) return embedded(6);
+  if (leadingZeros === 4 && g[4] === 0xffff && g[5] === 0) return embedded(6);
+  if (g[0] === 0x64 && g[1] === 0xff9b && !(g[2] | g[3] | g[4] | g[5])) return embedded(6);
+  if ((g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfec0) return "private";
+  // Outside global unicast this also excludes local-use NAT64, discard, link-local and multicast.
+  if ((g[0] & 0xe000) !== 0x2000) return "reserved";
+  if (g[0] === 0x2002) return embedded(1);
+  if (g[0] === 0x3fff && (g[1] & 0xf000) === 0) return "reserved";
+  if (g[0] === 0x2001 && (g[1] === 0 || g[1] === 0xdb8 || (g[1] === 2 && g[2] === 0) ||
+      (g[1] & 0xfff0) === 0x10 || (g[1] & 0xfff0) === 0x20)) return "reserved";
   return "public";
 }
 
@@ -78,8 +85,8 @@ function classifyV6(g: number[]): AddressClass {
 export function classifyAddress(ip: string): AddressClass {
   const family = isIP(ip);
   if (family === 4) {
-    const [a, b] = ip.split(".").map(Number);
-    return classifyV4(a, b);
+    const [a, b, c] = ip.split(".").map(Number);
+    return classifyV4(a, b, c);
   }
   return family === 6 ? classifyV6(groups(ip)) : "reserved";
 }

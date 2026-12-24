@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeSync, type Stats } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync, type Stats } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 
 /** Usage or configuration problem: the CLI maps it to exit code 2. */
@@ -80,7 +81,7 @@ export function writeRegularFile(dir: string, name: string, text: string): void 
     if (stat && !stat.isFile()) throw new ConfigError(`${name}: refusing to write over ${stat.isSymbolicLink() ? "a symlink" : "a non-regular file"}`);
   };
   refuseUnlessRegular();
-  const temp = join(root, `.${name}.${process.pid}.tmp`);
+  const temp = join(root, `.${name}.${randomBytes(6).toString("hex")}.tmp`);
   let fd: number;
   try {
     fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, 0o644);
@@ -109,7 +110,7 @@ interface GitRun {
 }
 
 function runGit(dir: string, args: string[]): GitRun {
-  const run = spawnSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
+  const run = spawnSync("git", ["-c", "core.fsmonitor=false", ...args], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
   return { status: run.error ? null : run.status, stdout: run.stdout ?? "", stderr: (run.stderr ?? "").trim().split("\n")[0] };
 }
 
@@ -140,14 +141,25 @@ export function readAtCommit(dir: string, sha: string, file: string): string | n
 function walk(dir: string): string[] {
   const files: string[] = [];
   const visit = (rel: string, depth: number): void => {
-    for (const item of readdirSync(join(dir, rel), { withFileTypes: true })) {
-      if (files.length >= WALK_FILE_LIMIT) return;
+    const items = readdirSync(join(dir, rel), { withFileTypes: true });
+    const project = !rel || items.some((item) => item.name === "package.json" && item.isFile());
+    for (const item of items) {
       const path = rel ? `${rel}/${item.name}` : item.name;
-      if (item.isFile() || item.isSymbolicLink()) files.push(path);
-      else if (item.isDirectory() && depth < WALK_DEPTH_LIMIT && !IGNORED_DIRS.has(item.name)) visit(path, depth + 1);
+      if (item.isFile() || item.isSymbolicLink()) {
+        if (files.length >= WALK_FILE_LIMIT) throw new ConfigError(`more than ${WALK_FILE_LIMIT} files in ${dir}`);
+        files.push(path);
+      } else if (item.isDirectory() && !(project && IGNORED_DIRS.has(item.name))) {
+        if (depth >= WALK_DEPTH_LIMIT) throw new ConfigError(`${path}: deeper than ${WALK_DEPTH_LIMIT} directories`);
+        visit(path, depth + 1);
+      }
     }
   };
-  visit("", 0);
+  try {
+    visit("", 0);
+  } catch (err) {
+    if (err instanceof ConfigError) throw err;
+    throw new ConfigError(`${dir}: cannot enumerate files (${errno(err)})`);
+  }
   return files;
 }
 
@@ -161,7 +173,7 @@ export interface Repo {
 
 /**
  * Tracked and not-ignored regular files of a git repo; a bounded directory walk when `dir` is not one.
- * Symlinks are never followed: one named like a file the extractors read is a `ConfigError`, any other is skipped.
+ * Refuse symlinked directories and source files. Other file links are not part of the surface.
  */
 export function openRepo(dir: string): Repo {
   let root: string;
@@ -171,11 +183,36 @@ export function openRepo(dir: string): Repo {
     throw new ConfigError(`${dir}: cannot resolve directory (${errno(err)})`);
   }
   const listed = runGit(dir, ["ls-files", "-co", "--exclude-standard", "-z"]);
-  const raw = listed.status === 0 ? listed.stdout.split("\0") : walk(dir);
+  if (listed.status !== 0) {
+    for (let parent = root; ; parent = dirname(parent)) {
+      if (lstatOrNull(join(parent, ".git"), ".git")) throw new ConfigError(`git ls-files failed: ${listed.stderr || "git could not be run"}`);
+      if (parent === dirname(parent)) break;
+    }
+  }
+  const raw = listed.status === 0 ? listed.stdout.split("\0") : walk(root);
+  const projects = new Set([""]);
+  for (const file of raw) if (file.endsWith("/package.json")) projects.add(file.slice(0, -"package.json".length));
+  const checked = new Set<string>();
   const files = sortedUnique(raw).filter((file) => {
-    if (file === "" || file.split("/").some((part) => IGNORED_DIRS.has(part))) return false;
-    const stat = lstatOrNull(join(root, file), file);
-    if (stat?.isSymbolicLink() && SURFACE_FILE.test(file)) throw new ConfigError(`${file}: refusing to read a symlinked source file`);
+    if (!file) return false;
+    for (let at = 0, slash = file.indexOf("/"); slash !== -1; at = slash + 1, slash = file.indexOf("/", at)) {
+      const parent = file.slice(0, slash);
+      if (checked.has(parent)) continue;
+      if (IGNORED_DIRS.has(file.slice(at, slash)) && projects.has(file.slice(0, at))) return false;
+      if (lstatOrNull(join(root, parent), parent)?.isSymbolicLink()) throw new ConfigError(`${parent}: refusing a symlinked directory`);
+      checked.add(parent);
+    }
+    const path = join(root, file);
+    const stat = lstatOrNull(path, file);
+    if (stat?.isSymbolicLink()) {
+      if (SURFACE_FILE.test(file)) throw new ConfigError(`${file}: refusing to read a symlinked source file`);
+      try {
+        if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) throw new ConfigError(`${file}: refusing a symlinked directory`);
+      } catch (err) {
+        if (err instanceof ConfigError) throw err;
+        throw new ConfigError(`${file}: cannot classify symlink (${errno(err)})`);
+      }
+    }
     // Deleted in the working tree but still in the index, or not a regular file: not part of head.
     return stat?.isFile() ?? false;
   });

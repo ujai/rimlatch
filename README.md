@@ -2,7 +2,7 @@
 
 **Attack-surface lockfile and security regression gate for TypeScript & Cloudflare web apps.**
 
-`rimlatch` writes your app's reachable surface (routes, server actions, Workers, guards, CORS, wrangler config, public env keys, third-party scripts) to a committed `rimlatch.lock.json`. A pull request that loosens it fails CI:
+`rimlatch` writes your app's declared surface (routes, server actions, Workers, guards, CORS, wrangler config, public env keys, third-party scripts) to a committed `rimlatch.lock.json`. An unsuppressed `block` finding fails CI. `review` findings pass and flag changes for a human:
 
 ```diff
  // app/api/children/route.ts
@@ -53,9 +53,11 @@ Edit `rimlatch.policy.json` so `guardSymbols` and `abuseControlSymbols` name the
 
 Exit codes: `0` pass or review-only, `1` an unsuppressed `block` finding, `2` usage or invalid configuration, or a probe URL that is refused, unreachable or timed out. Without `--base`, or when the base commit has no lockfile yet, the ratchet rules are skipped and the report says so. Only genuine absence skips the ratchet: a `--base` that is not a commit, starts with `-`, or cannot be read from git exits `2`.
 
-rimlatch never follows symlinks. A symlinked `rimlatch.lock.json` or `rimlatch.policy.json`, a symlinked source or config file, and any symlink under `--build` exit `2`; `--build` must resolve inside the project directory. The lock is written to a temporary file and renamed into place.
+Symlinked directories, source files, the lock or policy, and any symlink under `--build` exit `2`. The build must resolve inside the project directory. A failed git listing or an incomplete directory walk stops the run rather than writing a partial lock.
 
 ### GitHub Actions
+
+Both examples use tags for readability. Pin each `uses:` reference to a reviewed full commit SHA in CI.
 
 ```yaml
 - uses: actions/checkout@v7
@@ -126,12 +128,12 @@ Setting `url` makes the action run `probe` instead of `check`, in a step of its 
 | `AUTH001` | block | An existing entry lost a guard, or a proxy matcher was removed. |
 | `AUTH002` | block | A new server route or server action, or one that went from prerendered to server-rendered, has no guard and is not in `publicRoutes`. |
 | `DATA001` | block | Unscoped queries on a tenant table increased. |
-| `EDGE001` | block | A write entry lost an abuse control, or a new public write entry has none. |
+| `EDGE001` | block | A write entry lost an abuse control, or a new public write entry has none. Excludes server actions. |
 | `CF001` | block | A secret-shaped key sits in wrangler `vars`. |
 | `CF002` | block | `workers_dev` or `preview_urls` is enabled on a production Worker config. |
 | `CF003` | block | A handler reflects `Origin` with credentials, or a write/API handler sends `Access-Control-Allow-Origin: *`. |
 | `BUILD001` | block | A secret-shaped public env key; with `--build`, sourcemaps or private env keys in the public output. |
-| `STATIC001` | review | A new third-party script origin, or a version-pinned CDN script without `integrity=`. |
+| `STATIC001` | review | A new third-party script origin (including `//host`), or a version-pinned CDN script without a non-empty SHA-256, SHA-384 or SHA-512 integrity token. |
 | `POL001` | review | The policy was weakened, or `publicRoutes` contains a wildcard. Never suppressible. |
 | `POL002` | block | A suppression is expired, too far out, undated, unreasoned, or matches nothing. Never suppressible. |
 
@@ -143,10 +145,10 @@ Behaviour worth knowing:
 - A guard counts only in code the handler runs: its own statements, an IIFE or a callback handed to a call, and a nested or same-file helper where the handler calls it. A function that is only declared, stored in an object or returned counts for nothing. Around a wrapped handler (`export const GET = withAuth(handler)`), only the wrapper and the wrapped function are read, not its other arguments. A re-exported handler (`export { GET } from "./handler"`, `export * from`) is recorded with no guards.
 - A Worker keeps its catch-all `ALL` entry unless the file refuses other methods with a 405 (`if (request.method !== "POST") return ...405`, or a `switch` whose `default:` does), or default-exports a router: an identifier with explicit method routes registered on it (`app.get(...)`, `router.post(...)`) and no `.all`, `.use`, `.on` or mounted sub-router. `export default handler` on its own keeps `ALL`.
 - Entries are ratcheted per file, so two apps serving the same `METHOD target` are compared separately. A moved file keeps its history only one to one: one entry removed and one added under the same `METHOD target`. If two are added, both are new.
-- Public env keys are not collected from test code (`test/`, `tests/`, `e2e/`, `*.test.*`, `*.spec.*`).
+- Public env keys and tenant queries exclude test code (`test/`, `tests/`, `e2e/`, `*.test.*`, `*.spec.*`). Routes under `app/` and `pages/` still count, even at paths such as `/test`.
 - An entry listed in `publicRoutes` is exempt from `AUTH001`/`AUTH002`. Adding it there is itself a `POL001` review finding, so the decision is visible in the PR.
 - Echoing `Origin` is recorded as `allowlist` only when an Origin comparison (`ALLOWED.has(origin)`, an Origin-checking abuse control) decides that very header value: a ternary producing it, an `if` around it, or a guard clause returning before it. A file's CORS posture is its worst assignment: `reflect+credentials`, then `*`, `reflect`, `dynamic`, `allowlist`, a literal origin. A variable used as the header value is judged by every value the file gives that name, in any scope, and takes the worst.
-- `POL001` also reports additions to `allowedPublicEnv`, `allowedWranglerVars` and `allowedScriptOrigins`, a raised `maxSuppressionDays`, and an existing suppression whose `expires` moved later. A suppression is live up to and including its `expires` date.
+- Unknown top-level policy keys in head exit `2`. `check` ignores unknown keys in base so a PR can remove them. `POL001` reports added guard or abuse control symbols, tenant owner columns, allowlist additions, a raised `maxSuppressionDays` or a later suppression expiry. A suppression is live through its `expires` date.
 - A wrangler config with `pages_build_output_dir` is a Pages project and has no `workers.dev` route to flag.
 
 ## Probing a deployed URL
@@ -164,8 +166,8 @@ REVIEW     PROBE006  https://staging.example.com/
 
 | Rule | Severity | Fires when |
 | --- | --- | --- |
-| `PROBE001` | block | No `Content-Security-Policy`, or it allows `'unsafe-eval'` (`script-src`, else `default-src`) or scripts from `*` (`script-src-elem`, else `script-src`, else `default-src`). Report-Only does not count. |
-| `PROBE002` | block | On `https:` only: no `Strict-Transport-Security`, no single well-formed `max-age=<digits>` directive in it, or a `max-age` below `minHstsMaxAge` (default 15552000, 180 days). |
+| `PROBE001` | block | With `requireCsp`, no enforced CSP restricting scripts (`script-src`, `script-src-elem` or `default-src`). Allowing `'unsafe-eval'` or scripts from `*` blocks even when CSP is optional. Report-Only does not count. |
+| `PROBE002` | block | A redirect downgrades an HTTPS start to HTTP, or the HTTPS landing response lacks `Strict-Transport-Security` with a single valid `max-age` of at least `minHstsMaxAge` (default 15552000, 180 days). |
 | `PROBE003` | block | A CSP `frame-ancestors` that allows `*`, whatever `X-Frame-Options` says; or, with no `frame-ancestors` at all, no `X-Frame-Options: DENY`/`SAMEORIGIN`. |
 | `PROBE004` | review | `X-Content-Type-Options` is not `nosniff`. |
 | `PROBE005` | review | `Referrer-Policy` is missing, names no policy a browser recognises, or the last one it recognises is `unsafe-url`. |
@@ -185,8 +187,8 @@ Safety, since the URL may come from a pull request or a config file:
 - The host is resolved with `dns.lookup(host, { all: true })` and refused if **any** address is loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) or reserved (link-local and cloud metadata `169.254.0.0/16` and `fe80::/10`, CGNAT `100.64.0.0/10`, unspecified `0.0.0.0/8` and `::`, multicast). An IPv4-mapped, IPv4-compatible or NAT64 IPv6 address is judged as the IPv4 address inside it.
 - `--allow-loopback` opens loopback only; `--allow-private` opens private and loopback. No flag opens the reserved ranges.
 - The connection is pinned: requests go through `node:http` / `node:https` with a resolver that answers only with the addresses the guard just cleared, so a DNS answer that changes afterwards (DNS rebinding) cannot move a request. The hostname still supplies the `Host` header, TLS SNI and the name the certificate is verified against.
-- Redirects are followed by hand, at most five, and every target passes the same guard before it is requested.
-- Each request has one deadline (`--timeout`, default 8000 ms, at most 2147483647) that starts before DNS resolution and covers resolution, connection, headers and body. Each body is read up to `--max-bytes` (default 262144) and then dropped. A request that fails or times out, the sensitive-path requests included, exits `2` rather than passing, and the first one to fail cancels the others still in flight.
+- Every redirect (at most five) passes the guard. After the first public hop, neither flag permits a redirect to private or loopback addresses.
+- Each request has one deadline (`--timeout`, default 8000 ms, at most 2147483647) from DNS resolution through the body. Each body is read up to `--max-bytes` (default 262144, maximum 16777216) and then dropped. A failed or timed-out request cancels the others and exits `2`.
 
 The optional `probe` section of `rimlatch.policy.json` (found in `--dir`, or named with `--policy`) adjusts the checks; an unknown key exits `2`:
 
@@ -216,6 +218,7 @@ The optional `probe` section of `rimlatch.policy.json` (found in `--dir`, or nam
 rimlatch is a regression gate over *declared, syntactic* signals. It tells you a guard call disappeared; it cannot tell you the guard was right. Specifically:
 
 - **It does not prove authorisation is correct (IDOR).** A handler that calls `requireUser()` and then loads `children` by an ID from the URL without checking ownership passes every rule. `DATA001` counts owner-column predicates; it does not know whether the value compared is the caller's. Only **integration tests that sign in as user A and request user B's records** prove that. Write them for every tenant-scoped route.
+- **Not every route is an entry.** Next.js Pages Router `pages/api/**`, inline `'use server'` functions, `HEAD` and `OPTIONS` route exports, and Cloudflare Pages `functions/**` are not extracted. Proxy coverage uses matchers, not conditional path checks inside the proxy.
 - **It does not see account hygiene.** Cloudflare and GitHub 2FA, API token scopes, who holds dashboard access, secret rotation, leaked credentials in git history, and whether `wrangler secret` values are strong are all outside the repository and outside this tool.
 - **It does not follow imports or types.** Guards are matched by name within the handler and its same-file helpers. A guard buried in another module, or a function that merely shares a guard's name, is invisible or misread. Name your guards in the policy.
 - **It does not understand opaque routing.** For a Worker, guards and abuse controls are attributed to the whole file, not to individual paths. A 405 guard clause inside one helper is taken as the Worker's method list, even if another path skips it.
@@ -224,7 +227,7 @@ rimlatch is a regression gate over *declared, syntactic* signals. It tells you a
 - **`probe` sees one anonymous `GET` of one URL.** It does not log in, crawl, submit forms, send `OPTIONS` preflights or try other methods, so headers, cookies and CORS on other paths, behind authentication or on write handlers go unseen. It looks for two well-known files and a handful of sourcemaps, not for every backup, dump or admin path. A header being present says nothing about whether its value is right for your app: a CSP that passes can still allow an injectable origin.
 - **`probe`'s SSRF guard judges addresses, not what answers on them.** Each connection is pinned to the addresses the guard cleared, so DNS rebinding cannot move a request. But a public address that forwards to an internal service, or a network that routes a public-looking range internally, looks public to the guard. Prefer running `probe` from CI over a machine inside a private network.
 
-Treat a pass as "nothing we lock got weaker", never as "this app is secure".
+A passing gate means no unsuppressed `block` findings. It does not mean the app is secure.
 
 ## Related
 

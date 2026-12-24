@@ -2,7 +2,7 @@ import { readdirSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { extract } from "./extract.js";
 import { loadPolicy, LOCK_FILE, parsePolicy, POLICY_FILE, STARTER_POLICY } from "./policy.js";
-import { cmp, ConfigError, isInside, readAtCommit, readRegularFile, resolveCommit } from "./repo.js";
+import { cmp, ConfigError, isInside, isRecord, readAtCommit, readRegularFile, resolveCommit } from "./repo.js";
 import { evaluate, reportStatus, type BuildScan } from "./rules.js";
 import type { Report, ResolvedPolicy, RimLatch } from "./types.js";
 
@@ -36,12 +36,19 @@ function buildFiles(root: string, build: string): string[] {
   return files.sort(cmp);
 }
 
-function scanBuild(dir: string, build: string, privateEnvKeys: readonly string[]): BuildScan {
-  let root: string;
+function buildRoot(dir: string, build: string): string {
+  try {
+    const root = realpathSync(resolve(dir, build));
+    if (isInside(realpathSync(dir), root)) return root;
+  } catch {
+    throw new ConfigError(`--build: cannot read directory ${build}`);
+  }
+  throw new ConfigError(`--build: ${build} resolves outside the project directory`);
+}
+
+function scanBuild(root: string, build: string, privateEnvKeys: readonly string[]): BuildScan {
   let files: string[];
   try {
-    root = realpathSync(resolve(dir, build));
-    if (!isInside(realpathSync(dir), root)) throw new ConfigError(`--build: ${build} resolves outside the project directory`);
     files = buildFiles(root, build);
   } catch (err) {
     if (err instanceof ConfigError) throw err;
@@ -60,6 +67,7 @@ function scanBuild(dir: string, build: string, privateEnvKeys: readonly string[]
 /** Re-extracts the head surface, compares it with the committed lock and the base ref, and runs every rule. */
 export function check(options: CheckOptions): Report {
   const { dir, base } = options;
+  const root = options.build === undefined ? undefined : buildRoot(dir, options.build);
   const policy = loadPolicy(dir);
   const { lock, privateEnvKeys } = extract(dir, policy);
 
@@ -74,11 +82,26 @@ export function check(options: CheckOptions): Report {
       } catch {
         throw new ConfigError(`${base}:${LOCK_FILE}: invalid JSON`);
       }
-      if (baseLock.schemaVersion !== 1) throw new ConfigError(`${base}:${LOCK_FILE}: schemaVersion must be 1`);
+      if (!isRecord(baseLock) || baseLock.schemaVersion !== 1) throw new ConfigError(`${base}:${LOCK_FILE}: schemaVersion must be 1`);
+      for (const field of ["adapters", "entries", "proxies", "workers", "headers", "publicEnvKeys", "scriptOrigins"]) {
+        if (!Array.isArray(baseLock[field])) throw new ConfigError(`${base}:${LOCK_FILE}: ${field} must be an array`);
+      }
+      const strings = (v: unknown): boolean => Array.isArray(v) && v.every((s) => typeof s === "string");
+      if (!strings(baseLock.adapters) || !strings(baseLock.publicEnvKeys) ||
+          !baseLock.entries.every((e) => isRecord(e) && strings([e.method, e.target, e.framework, e.file]) &&
+            Array.isArray(e.guards) && e.guards.every((g) => isRecord(g) && typeof g.symbol === "string") && strings(e.abuseControls)) ||
+          !baseLock.proxies.every((p) => isRecord(p) && typeof p.file === "string" && strings(p.matchers)) ||
+          !baseLock.scriptOrigins.every((s) => isRecord(s) && typeof s.origin === "string") ||
+          !baseLock.workers.every(isRecord) || !baseLock.headers.every(isRecord) ||
+          (baseLock.tenantQueries !== undefined && (!isRecord(baseLock.tenantQueries) ||
+            !Object.values(baseLock.tenantQueries).every((v) => isRecord(v) &&
+              Number.isSafeInteger(v.scoped) && v.scoped >= 0 && Number.isSafeInteger(v.unscoped) && v.unscoped >= 0)))) {
+        throw new ConfigError(`${base}:${LOCK_FILE}: invalid lock data`);
+      }
     }
     // A base commit with a lock but no policy file ran on the starter policy, so that is what head is compared with.
     const policyText = readAtCommit(dir, sha, POLICY_FILE);
-    if (policyText !== null) basePolicy = parsePolicy(policyText, `${base}:${POLICY_FILE}`);
+    if (policyText !== null) basePolicy = parsePolicy(policyText, `${base}:${POLICY_FILE}`, { strict: false });
     else if (baseLock !== null) basePolicy = STARTER_POLICY;
   }
 
@@ -88,7 +111,7 @@ export function check(options: CheckOptions): Report {
     policy,
     basePolicy,
     lockOnDisk: readRegularFile(join(dir, LOCK_FILE), LOCK_FILE),
-    build: options.build === undefined ? undefined : scanBuild(dir, options.build, privateEnvKeys),
+    build: root === undefined ? undefined : scanBuild(root, options.build!, privateEnvKeys),
     today: options.today ?? new Date().toISOString().slice(0, 10),
   });
   return { status: reportStatus(findings), base: base ?? null, ratchet: baseLock !== null, findings };
