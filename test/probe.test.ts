@@ -1,62 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
+import type { IncomingMessage } from "node:http";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { classifyAddress, ConfigError, DEFAULT_PROBE_POLICY, inspectCookies, inspectHeaders, probe, type ProbeOptions, type Report } from "../src/index.js";
-import { isoDate, makeRepo, POLICY, rimlatch, rimlatchAsync, write } from "./helpers.js";
-
-type Handler = (req: IncomingMessage, res: ServerResponse) => void;
-interface Reply {
-  status?: number;
-  headers?: Record<string, string | string[]>;
-  body?: string;
-}
-
-const HARDENED = {
-  "content-type": "text/html; charset=utf-8",
-  "content-security-policy": "default-src 'self'; frame-ancestors 'none'",
-  "x-content-type-options": "nosniff",
-  "referrer-policy": "strict-origin-when-cross-origin",
-  "permissions-policy": "geolocation=()",
-};
-const TEXT = { "content-type": "text/plain" };
-const PAGE = "<!doctype html><title>ok</title>";
-
-/** A loopback server for one test; `seen` records every request as `METHOD path`. */
-async function serve(t: TestContext, handler: Handler): Promise<{ url: string; seen: string[] }> {
-  const seen: string[] = [];
-  const server = createServer((req, res) => {
-    seen.push(`${req.method} ${req.url}`);
-    handler(req, res);
-  });
-  await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
-  t.after(() => {
-    server.closeAllConnections();
-    server.close();
-  });
-  // Listening on a TCP port, so `address()` is the AddressInfo form, never a pipe name or null.
-  const address = server.address() as AddressInfo;
-  return { url: `http://127.0.0.1:${address.port}`, seen };
-}
-
-/** Routes by path, with hardened headers unless a reply overrides them; anything else is `fallback`. */
-const site =
-  (routes: Record<string, Reply>, fallback: Reply = { status: 404, headers: TEXT, body: "not found" }, base: Record<string, string> = HARDENED): Handler =>
-  (req, res) => {
-    const reply = routes[new URL(req.url ?? "/", "http://x").pathname] ?? fallback;
-    res.writeHead(reply.status ?? 200, { ...base, ...reply.headers });
-    res.end(reply.body ?? PAGE);
-  };
-
-function tempDir(t: TestContext, policy?: object): string {
-  const dir = mkdtempSync(join(tmpdir(), "rimlatch-probe-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  if (policy) write(dir, { "rimlatch.policy.json": policy });
-  return dir;
-}
+import { HARDENED, isoDate, makeRepo, PAGE, POLICY, rimlatch, rimlatchAsync, serve, site, tempDir, TEXT, type Handler } from "./helpers.js";
 
 /** In-process probe of a loopback server, reading no policy unless `options.dir` holds one. */
 const run = (t: TestContext, url: string, options: Partial<ProbeOptions> = {}): Promise<Report> =>

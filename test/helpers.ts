@@ -1,7 +1,10 @@
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const CLI = fileURLToPath(new URL("../src/cli.js", import.meta.url));
@@ -75,3 +78,54 @@ export function checkChange(dir: string, files: Files, ...args: string[]): { sta
 }
 
 export const isoDate = (offsetDays: number): string => new Date(Date.now() + offsetDays * 86_400_000).toISOString().slice(0, 10);
+
+export type Handler = (req: IncomingMessage, res: ServerResponse) => void;
+export interface Reply {
+  status?: number;
+  headers?: Record<string, string | string[]>;
+  body?: string;
+}
+
+export const HARDENED = {
+  "content-type": "text/html; charset=utf-8",
+  "content-security-policy": "default-src 'self'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "permissions-policy": "geolocation=()",
+};
+export const TEXT = { "content-type": "text/plain" };
+export const PAGE = "<!doctype html><title>ok</title>";
+
+/** A loopback server for one test; `seen` records every request as `METHOD path`. */
+export async function serve(t: TestContext, handler: Handler): Promise<{ url: string; seen: string[] }> {
+  const seen: string[] = [];
+  const server = createServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    handler(req, res);
+  });
+  await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  // Listening on a TCP port, so `address()` is the AddressInfo form, never a pipe name or null.
+  const address = server.address() as AddressInfo;
+  return { url: `http://127.0.0.1:${address.port}`, seen };
+}
+
+/** Routes by path, with hardened headers unless a reply overrides them; anything else is `fallback`. */
+export const site =
+  (routes: Record<string, Reply>, fallback: Reply = { status: 404, headers: TEXT, body: "not found" }, base: Record<string, string> = HARDENED): Handler =>
+  (req, res) => {
+    const reply = routes[new URL(req.url ?? "/", "http://x").pathname] ?? fallback;
+    res.writeHead(reply.status ?? 200, { ...base, ...reply.headers });
+    res.end(reply.body ?? PAGE);
+  };
+
+/** A temporary directory removed after the test, holding `policy` as its `rimlatch.policy.json` when given. */
+export function tempDir(t: TestContext, policy?: object): string {
+  const dir = mkdtempSync(join(tmpdir(), "rimlatch-probe-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  if (policy) write(dir, { "rimlatch.policy.json": policy });
+  return dir;
+}
