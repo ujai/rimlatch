@@ -31,7 +31,7 @@ test("the lockfile is a deterministic function of the tracked files", () => {
     "proxy.ts": 'export function proxy(req) { return auth.api.getSession(req); }\nexport const config = { matcher: ["/api/a/:path*"] };\n',
     "wrangler.toml": `${WRANGLER_LOCKED}[vars]\nZONE = "z"\nAPP_ENV = "prod"\n[[kv_namespaces]]\nbinding = "CACHE"\nid = "1"\n[env.staging]\nworkers_dev = true\n`,
     "public/_headers": "/*\n  X-Frame-Options: DENY\n  Strict-Transport-Security: max-age=63072000; includeSubDomains\n  Content-Security-Policy: default-src 'self'; script-src 'self' https://cdn.example\n",
-    "public/index.html": '<script src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js" integrity="sha384-x" crossorigin="anonymous"></script>\n',
+    "public/index.html": `<script src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js" integrity="sha384-${"A".repeat(64)}" crossorigin="anonymous"></script>\n`,
     "src/db/q.ts": "export const all = () => db.select().from(children);\nexport const mine = (u) => db.delete(children).where(eq(children.parentId, u));\n",
   };
   const dir = makeRepo(files);

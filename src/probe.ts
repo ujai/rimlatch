@@ -22,11 +22,6 @@ export interface ProbeOptions extends TargetOptions {
   maxBytes?: number;
   /** YYYY-MM-DD override for suppression expiry; defaults to the current UTC date. */
   today?: string;
-  /**
-   * Replaces the built-in transport, for tests. The built-in one connects only to the addresses the SSRF guard
-   * cleared; a replacement is handed the URL alone, so pinning the connection becomes its own business.
-   */
-  fetch?: typeof fetch;
 }
 
 /** The longest delay a timer honours; anything above it fires at once. */
@@ -38,6 +33,12 @@ const REDIRECT = new Set([301, 302, 303, 307, 308]);
 const UNTRUSTED_ORIGIN = "https://rimlatch-probe-untrusted.invalid";
 const REFERRER_POLICIES = new Set(["no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin", "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url"]);
 const SAME_SITE = new Set(["strict", "lax", "none"]);
+/**
+ * Sources that name no host: a bare `http:` or `https:` scheme (group 1), or a `*` host with or without a scheme
+ * (group 2), a port (group 3: `*` or digits) and a trailing `/`.
+ */
+const ANY_HOST = /^(?:(https?):|(?:(https?):\/\/)?\*(?::(\*|\d+))?\/?)$/;
+const DEFAULT_PORT: Record<string, number> = { http: 80, https: 443 };
 
 interface Answer {
   status: number;
@@ -69,6 +70,25 @@ export function assertLimit(value: number, name: string, max = 16 * 1024 * 1024)
   if (Number.isSafeInteger(value) && value >= 1 && value <= max) return value;
   const showLimit = max === MAX_TIMEOUT || (Number.isSafeInteger(value) && value > max);
   throw new ConfigError(`${name} must be a positive integer${showLimit ? ` no greater than ${max}` : ""}`);
+}
+
+/**
+ * The `scheme:port` pairs (`scheme:*` for every port) on which `source` lets any host frame a page served over
+ * `own`; none when it names a host. Read as a browser matches a source: one without a scheme takes the page's,
+ * `http` also matches `https`, and one without a port means the default port of the ancestor's scheme.
+ */
+function anyHostGrants(source: string, own: string): string[] {
+  if (source === "*") return ["http:*", "https:*"];
+  const match = ANY_HOST.exec(source);
+  if (match === null) return [];
+  const [, bare, scheme = own, port] = match;
+  const schemes = (bare ?? scheme) === "http" ? ["http", "https"] : ["https"];
+  if (bare !== undefined || port === "*") return schemes.map((s) => `${s}:*`);
+  if (port === undefined) return schemes.map((s) => `${s}:${DEFAULT_PORT[s]}`);
+  const grants = schemes.map((s) => `${s}:${Number(port)}`);
+  // The upgrade from `http` to `https` takes port 80 to 443 with it.
+  if (schemes.length === 2 && Number(port) === 80) grants.push("https:443");
+  return grants;
 }
 
 type Csp = Map<string, string[]>;
@@ -139,10 +159,28 @@ export function inspectHeaders(url: URL, headers: Headers, policy: ResolvedProbe
   // A browser that sees an enforced frame-ancestors ignores X-Frame-Options, so the header cannot rescue a wildcard.
   const frameAncestors = csp.map((p) => p.get("frame-ancestors")).filter((sources) => sources !== undefined);
   if (frameAncestors.length > 0) {
-    if (frameAncestors.every((sources) => sources.includes("*"))) add("PROBE003", "CSP frame-ancestors allows any origin (*)");
+    // Every policy is enforced, so framing is open to all only on a scheme and port that each one grants to any
+    // host: `https://*:443` and `https://*:8443` are each that broad, and together admit no ancestor at all.
+    const own = url.protocol === "https:" ? "https" : "http";
+    const granted = frameAncestors.map((sources) => {
+      const grants = new Map<string, string>();
+      for (const source of sources) for (const grant of anyHostGrants(source, own)) if (!grants.has(grant)) grants.set(grant, source);
+      return grants;
+    });
+    for (const grant of new Set(granted.flatMap((grants) => [...grants.keys()]))) {
+      const broad = granted.map((grants) => grants.get(grant) ?? grants.get(grant.replace(/\d+$/, "*")));
+      if (broad.some((source) => source === undefined)) continue;
+      add("PROBE003", `CSP frame-ancestors lets any site frame the page (${broad.find((source) => source !== "*") ?? "*"})`);
+      break;
+    }
   } else {
-    const xfo = headers.get("x-frame-options")?.trim().toLowerCase();
-    if (xfo !== "deny" && xfo !== "sameorigin") add("PROBE003", "no X-Frame-Options (DENY or SAMEORIGIN) and no CSP frame-ancestors");
+    // Repeated headers arrive comma-joined. A browser lower-cases and splits them into a set of distinct values
+    // (WHATWG HTML, "check a navigation response's adherence to X-Frame-Options"). DENY or SAMEORIGIN in it refuses
+    // framing, alone or among others; so does ALLOWALL among others, as a conflict. ALLOWALL alone, however often
+    // repeated, and values that are all unrecognised (`ALLOW-FROM ...`) protect nothing.
+    const xfo = new Set((headers.get("x-frame-options") ?? "").split(",").map((value) => value.trim().toLowerCase()));
+    const refuses = xfo.has("deny") || xfo.has("sameorigin") || (xfo.size > 1 && xfo.has("allowall"));
+    if (!refuses) add("PROBE003", "no X-Frame-Options (DENY or SAMEORIGIN) and no CSP frame-ancestors");
   }
 
   if (headers.get("x-content-type-options")?.trim().toLowerCase() !== "nosniff") add("PROBE004", "X-Content-Type-Options is not nosniff");
@@ -168,11 +206,22 @@ export function inspectCookies(url: URL, setCookies: readonly string[]): Finding
     const [pair, ...attributes] = cookie.split(";");
     const flags = new Map<string, string>();
     for (const attribute of attributes) {
-      const [key, value = ""] = attribute.split("=");
-      flags.set(key.trim().toLowerCase(), value.trim().toLowerCase());
+      // The value is everything after the first `=`: `Path=/=x` is the path `/=x`, not `/`.
+      const equals = attribute.indexOf("=");
+      const key = equals === -1 ? attribute : attribute.slice(0, equals);
+      flags.set(key.trim().toLowerCase(), equals === -1 ? "" : attribute.slice(equals + 1).trim().toLowerCase());
     }
-    const target = `${display(url)} cookie ${pair.split("=")[0].trim()}`;
+    const name = pair.split("=")[0].trim();
+    const target = `${display(url)} cookie ${name}`;
     const sameSite = flags.get("samesite");
+    // A browser discards a prefixed cookie that breaks its prefix's promise, so the application never gets it back.
+    const prefix = /^__(?:host|secure)-/i.exec(name)?.[0].toLowerCase();
+    if (prefix !== undefined) {
+      const label = prefix === "__host-" ? "__Host-" : "__Secure-";
+      if (!flags.has("secure")) findings.push(finding("PROBE013", target, `${label} prefix without Secure`));
+      if (prefix === "__host-" && flags.get("path") !== "/") findings.push(finding("PROBE013", target, "__Host- prefix without Path=/"));
+      if (prefix === "__host-" && flags.get("domain")) findings.push(finding("PROBE013", target, "__Host- prefix with a Domain attribute"));
+    }
     if (!flags.has("secure")) {
       if (sameSite === "none") findings.push(finding("PROBE011", target, "SameSite=None without Secure"));
       else if (url.protocol === "https:") findings.push(finding("PROBE011", target, "missing Secure on an https response"));
@@ -270,7 +319,7 @@ async function readCapped(res: Response, maxBytes: number): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/** The same request through an injected `fetch`. */
+/** The same request through a stand-in `fetch`. */
 async function fetchGet(request: typeof fetch, { url, headers, signal, maxBytes, wantBody }: Outgoing): Promise<Answer> {
   const res = await request(url, { method: "GET", redirect: "manual", signal, headers });
   let body = "";
@@ -278,6 +327,8 @@ async function fetchGet(request: typeof fetch, { url, headers, signal, maxBytes,
   else await res.body?.cancel();
   return { status: res.status, headers: res.headers, body };
 }
+
+type Transport = (request: Outgoing) => Promise<Answer>;
 
 function loadProbePolicy(options: ProbeOptions): { policy: ProbePolicyFile; file: string } {
   if (options.policy !== undefined) {
@@ -295,12 +346,24 @@ function loadProbePolicy(options: ProbeOptions): { policy: ProbePolicyFile; file
  * connection pinned to the addresses the guard cleared, every request bounded by the timeout and the byte cap.
  * A URL that cannot be probed is a `ConfigError`.
  */
-export async function probe(options: ProbeOptions): Promise<Report> {
+export function probe(options: ProbeOptions): Promise<Report> {
+  return run(options, pinnedGet);
+}
+
+/**
+ * `probe` over a stand-in transport, for the test suite alone: not exported from the package and not an option.
+ * The built-in transport connects only to the addresses the SSRF guard cleared; a stand-in is handed the URL, so
+ * what it connects to is its own business.
+ */
+export function probeWithFetch(options: ProbeOptions, request: typeof fetch): Promise<Report> {
+  return run(options, fetchGet.bind(null, request));
+}
+
+async function run(options: ProbeOptions, transport: Transport): Promise<Report> {
   const timeout = options.timeout === undefined ? 8000 : assertLimit(options.timeout, "timeout", MAX_TIMEOUT);
   const maxBytes = options.maxBytes === undefined ? 262_144 : assertLimit(options.maxBytes, "maxBytes");
   const { policy, file } = loadProbePolicy(options);
   const rules = policy.probe;
-  const transport = options.fetch === undefined ? pinnedGet : fetchGet.bind(null, options.fetch);
   if (!URL.canParse(options.url)) throw new ConfigError("not a valid URL");
   const start = new URL(options.url);
 
@@ -417,6 +480,9 @@ export async function probe(options: ProbeOptions): Promise<Report> {
           else findings.push(finding("PROBE010", target, "reflects an untrusted Origin in Access-Control-Allow-Origin"));
         } else if (allowOrigin === "*" && credentials) {
           findings.push(finding("PROBE009", target, "invalid CORS combination: Access-Control-Allow-Origin: * with Access-Control-Allow-Credentials: true (browsers refuse it for credentialed requests)"));
+        } else if (allowOrigin === "null" && credentials) {
+          // `null` is the Origin of a sandboxed iframe, a `data:` document and a redirected request: any site can send it.
+          findings.push(finding("PROBE009", target, "Access-Control-Allow-Origin: null with Access-Control-Allow-Credentials: true (any site can send Origin: null from a sandboxed iframe)"));
         }
       }),
     );
@@ -434,7 +500,7 @@ export async function probe(options: ProbeOptions): Promise<Report> {
   );
   if (siblings.signal.aborted) throw failure;
 
-  applySuppressions(findings, policy, options.today ?? new Date().toISOString().slice(0, 10), file, isProbeRule);
+  applySuppressions(findings, policy, options.today ?? new Date().toISOString().slice(0, 10), file, (s) => isProbeRule(s.rule));
   findings.sort(findingOrder);
   return { status: reportStatus(findings), base: null, ratchet: false, probe: { url: display(start), finalUrl: display(landing.url) }, findings };
 }

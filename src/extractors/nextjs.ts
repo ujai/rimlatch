@@ -6,7 +6,10 @@ import { addCorsRule, addEntry, CODE, HTTP_METHODS, projectRoots, type Ctx } fro
 
 const CONFIG = /^next\.config\.[cm]?[jt]s$/;
 const ROUTE = /^(?:src\/)?app\/(?:(.*)\/)?route\.[cm]?[jt]sx?$/;
-const PROXY_FILES = ["src/proxy", "proxy", "src/middleware", "middleware"].flatMap((base) => ["ts", "js", "mjs"].map((ext) => `${base}.${ext}`));
+/** The file's base name is also the export Next.js runs: `proxy` from `proxy.*`, `middleware` from `middleware.*`. */
+const PROXY_NAMES = ["proxy", "middleware"];
+/** The default `pageExtensions`: Next.js looks for the proxy under no other. A custom `pageExtensions` is not read. */
+const PROXY_EXTENSIONS = ["tsx", "ts", "jsx", "js"];
 const MATCH_ALL = "/:path*";
 /** Recorded for a matcher that is not a string literal: it is in the lock so a change shows, and it covers nothing. */
 const DYNAMIC_MATCHER = "<dynamic>";
@@ -113,13 +116,22 @@ export function extractNextjs(ctx: Ctx): void {
   for (const root of roots) {
     // A proxy only counts as a guard when it calls a declared guard symbol: a header-setting proxy protects nothing.
     const guarding: { file: string; matchers: string[] }[] = [];
-    for (const file of PROXY_FILES.map((name) => root + name).filter((f) => ctx.repo.has(f))) {
+    // Next.js reads the proxy from beside `app/` or `pages/`: in `src/` only when the project root holds neither.
+    // A proxy file at the other level never runs, so it is no proxy and is left out of the lock.
+    const holds = (dir: string): boolean => ctx.repo.files.some((f) => f.startsWith(`${root}${dir}/`));
+    const beside = !holds("app") && !holds("pages") && (holds("src/app") || holds("src/pages")) ? "src/" : "";
+    const found = PROXY_NAMES.flatMap((name) => PROXY_EXTENSIONS.map((ext) => ({ name, file: `${root}${beside}${name}.${ext}` }))).filter((p) => ctx.repo.has(p.file));
+    for (const { name, file } of found) {
       const sf = ctx.sf(file);
       const matchers = proxyMatchers(sf);
       ctx.proxies.push({ file, matchers });
-      // The guard has to be reachable from the function Next.js runs, not merely written somewhere in the file.
+      // Next.js runs one proxy. It refuses `proxy.*` beside `middleware.*`, and which of two extensions it would
+      // pick is not for this to guess: competing files are all recorded and none is credited as a guard.
+      if (found.length > 1) continue;
+      // The guard has to be reachable from the function Next.js runs, not merely written somewhere in the file:
+      // the export named after the file, or the default export. `export function middleware` in `proxy.ts` never runs.
       const exported = exportsOf(sf);
-      const handler = exported.get("proxy") ?? exported.get("middleware") ?? exported.get("default");
+      const handler = exported.get(name) ?? exported.get("default");
       if (handler && symbolCalls(handler, ctx.policy.guardSymbols, localDecls(sf)).size > 0) guarding.push({ file, matchers });
     }
 

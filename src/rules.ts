@@ -28,6 +28,7 @@ export const RULES: Record<string, { severity: Severity; title: string }> = {
   PROBE010: { severity: "review", title: "CORS reflects an untrusted origin" },
   PROBE011: { severity: "block", title: "Cookie can travel without Secure" },
   PROBE012: { severity: "review", title: "Cookie missing HttpOnly or SameSite" },
+  PROBE013: { severity: "review", title: "Cookie breaks its __Host- or __Secure- prefix" },
 };
 
 /** Rules only `rimlatch probe` can fire; `check` never sees their findings. */
@@ -83,14 +84,14 @@ function suppressionProblem(s: Suppression, maxDays: number, today: string): str
 
 /**
  * Marks the findings each valid suppression covers and adds a `POL002` for every invalid one.
- * `unmatchedIsStale` says whether a suppression of that rule proves anything by matching nothing in this run.
+ * `unmatchedIsStale` says whether that suppression proves anything by matching nothing in this run.
  */
 export function applySuppressions(
   findings: Finding[],
   policy: Pick<ResolvedPolicy, "suppressions" | "maxSuppressionDays">,
   today: string,
   file: string,
-  unmatchedIsStale: (rule: string) => boolean,
+  unmatchedIsStale: (suppression: Suppression) => boolean,
 ): void {
   const invalid = (target: string, message: string): void => {
     findings.push({ rule: "POL002", severity: RULES.POL002.severity, target, message, file });
@@ -104,7 +105,7 @@ export function applySuppressions(
     }
     const hits = findings.filter((f) => f.rule === s.rule && globMatch(s.target, f.target));
     for (const f of hits) f.suppressed = { reason: s.reason, expires: s.expires };
-    if (hits.length === 0 && unmatchedIsStale(s.rule)) invalid(label, "matches zero findings; remove it");
+    if (hits.length === 0 && unmatchedIsStale(s)) invalid(label, "matches zero findings; remove it");
   }
 }
 
@@ -253,8 +254,14 @@ export function evaluate(input: RuleInput): Finding[] {
     );
   }
 
+  // STATIC001 has two halves on the same `origin file` target. The SRI half is head-only and has already run. The
+  // new-origin half needs a base: skipped, it could still fire for a script head loads from an origin the policy
+  // does not allow, so only a suppression matching such a script is left for the ratchet to judge.
+  const awaitsRatchet = (s: Suppression): boolean =>
+    RATCHET_RULES.has(s.rule) &&
+    (s.rule !== "STATIC001" || head.scriptOrigins.some((o) => !policy.allowedScriptOrigins.includes(o.origin) && globMatch(s.target, `${o.origin} ${o.file}`)));
   // A probe suppression is judged by `rimlatch probe`, the only command that can produce its finding.
-  applySuppressions(findings, policy, input.today, POLICY_FILE, (rule) => !isProbeRule(rule) && (base !== null || !RATCHET_RULES.has(rule)));
+  applySuppressions(findings, policy, input.today, POLICY_FILE, (s) => !isProbeRule(s.rule) && (base !== null || !awaitsRatchet(s)));
 
   return findings.sort(findingOrder);
 }
