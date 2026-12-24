@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync, type Stats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeSync, type Stats } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 
 /** Usage or configuration problem: the CLI maps it to exit code 2. */
@@ -172,17 +172,27 @@ function walk(dir: string): string[] {
   return files;
 }
 
+/** The normal listing covers the skill at its canonical path. Only the alias is skipped. */
+function isSkillLink(root: string, file: string): boolean {
+  const name = /^\.claude\/skills\/([a-zA-Z0-9_-]+)$/.exec(file)?.[1];
+  if (!name) return false;
+  const link = join(root, file);
+  const target = join(root, ".agents", "skills", name);
+  return readlinkSync(link) === `../../.agents/skills/${name}` && realpathSync.native(link) === target;
+}
+
 export interface Repo {
   readonly dir: string;
   /** Sorted repo-relative POSIX paths of regular files. */
   readonly files: readonly string[];
+  readonly skillLinks: readonly string[];
   has(file: string): boolean;
   read(file: string): string;
 }
 
 /**
  * Tracked and not-ignored regular files of a git repo; a bounded directory walk when `dir` is not one.
- * Refuse symlinked directories and source files. Other file links are not part of the surface.
+ * Refuse symlinked directories except verified skill links. Never read symlinked source files.
  */
 export function openRepo(dir: string): Repo {
   let root: string;
@@ -206,6 +216,7 @@ export function openRepo(dir: string): Repo {
     if (slash > 0 && FRAMEWORK_CONFIG.test(file.slice(slash)) && lstatOrNull(join(root, file), file)?.isFile()) projects.add(file.slice(0, slash));
   }
   const checked = new Set<string>();
+  const skillLinks: string[] = [];
   const files = sortedUnique(raw).filter((file) => {
     if (!file) return false;
     for (let at = 0, slash = file.indexOf("/"); slash !== -1; at = slash + 1, slash = file.indexOf("/", at)) {
@@ -221,7 +232,16 @@ export function openRepo(dir: string): Repo {
     if (stat?.isSymbolicLink()) {
       if (SURFACE_FILE.test(file)) throw new ConfigError(`${file}: refusing to read a symlinked source file`);
       try {
-        if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) throw new ConfigError(`${file}: refusing a symlinked directory`);
+        if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) {
+          if (!isSkillLink(root, file)) throw new ConfigError(`${file}: refusing a symlinked directory`);
+          if (!skillLinks.length) {
+            for (const parent of [".claude", ".claude/skills"]) {
+              const config = readdirSync(join(root, parent)).sort(cmp).find((name) => name === "package.json" || FRAMEWORK_CONFIG.test(name));
+              if (config) throw new ConfigError(`${file}: refusing a symlinked directory under a project rooted by ${parent}/${config}`);
+            }
+          }
+          skillLinks.push(file);
+        }
       } catch (err) {
         if (err instanceof ConfigError) throw err;
         throw new ConfigError(`${file}: cannot classify symlink (${errno(err)})`);
@@ -235,6 +255,7 @@ export function openRepo(dir: string): Repo {
   return {
     dir,
     files,
+    skillLinks,
     has: (file) => known.has(file),
     read(file) {
       let text = cache.get(file);

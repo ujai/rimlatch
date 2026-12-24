@@ -300,6 +300,92 @@ test("Git and plain directories skip build directories at the repo root and fram
   assert.throws(() => openRepo(repo), ConfigError);
 });
 
+for (const tracked of [false, true]) {
+  const mode = tracked ? "git" : "plain directory";
+  const skill = ".agents/skills/verify";
+  const alias = ".claude/skills/verify";
+
+  test(`${mode}: snapshot and check skip a local skill alias without changing the lock`, (t) => {
+    const dir = tempDir(t);
+    if (tracked) git(dir, "init", "-q");
+    write(dir, {
+      [policy]: POLICY,
+      [`${skill}/SKILL.md`]: "Verify",
+      [`${skill}/scripts/verify_driver.mjs`]: "export const verify = () => true",
+      [`${skill}/scripts/browser.ts`]: "export const port: number = 9222",
+      [`${skill}/evals.json`]: "[]",
+      ".gitignore": "node_modules/\n",
+      [`${skill}/node_modules/example/index.js`]: "export default {}",
+      "wrangler.toml": 'workers_dev = false\npreview_urls = false\n[assets]\ndirectory = "."',
+      "pages/wrangler.toml": 'pages_build_output_dir = "../.claude/skills"',
+    });
+    const before = extract(dir, STARTER_POLICY).lock;
+    mkdirSync(join(dir, ".claude/skills"), { recursive: true });
+    symlinkSync(`../../${skill}`, join(dir, alias));
+    if (tracked) {
+      git(dir, "add", "-A");
+      assert.match(git(dir, "ls-files", "-s", alias), /^120000 /);
+    }
+    assert.deepEqual(extract(dir, STARTER_POLICY).lock, before);
+    const repo = openRepo(dir);
+    for (const file of ["SKILL.md", "scripts/verify_driver.mjs", "scripts/browser.ts", "evals.json"]) {
+      assert.ok(repo.has(`${skill}/${file}`));
+      assert.ok(!repo.has(`${alias}/${file}`));
+    }
+    for (const command of ["snapshot", "check"]) {
+      const run = rimlatch(dir, command);
+      assert.equal(run.status, 0, run.stderr || run.stdout);
+    }
+    for (const file of [".claude/package.json", ".claude/next.config.ts", ".claude/skills/astro.config.mjs", ".claude/skills/package.json"]) {
+      write(dir, { [file]: "{}" });
+      assert.throws(() => openRepo(dir), {
+        constructor: ConfigError,
+        message: /\.claude\/skills\/verify: refusing a symlinked directory under a project rooted by \.claude\//,
+      }, file);
+      rmSync(join(dir, file));
+    }
+    for (const config of [`main = "../${alias}/scripts/verify_driver.mjs"`, `[env.prod]\nmain = "../${alias}"`]) {
+      write(dir, { "service/wrangler.toml": config });
+      assert.throws(() => extract(dir, STARTER_POLICY), {
+        constructor: ConfigError,
+        message: /service\/wrangler\.toml: refusing main through symlinked directory \.claude\/skills\/verify/,
+      }, config);
+    }
+    assert.equal(rimlatch(dir, "check").status, 2);
+  });
+
+  test(`${mode}: refuse surface and escaping links but skip dangling non-surface links`, (t) => {
+    const dir = tempDir(t);
+    if (tracked) git(dir, "init", "-q");
+    write(dir, { [`${skill}/SKILL.md`]: "Verify" });
+    mkdirSync(join(dir, "docs"));
+    symlinkSync("../build/docs", join(dir, "docs/latest"));
+    assert.ok(!openRepo(dir).has("docs/latest"));
+    symlinkSync("../build/index.ts", join(dir, "docs/index.ts"));
+    assert.throws(() => openRepo(dir), /refusing to read a symlinked source file/);
+    rmSync(join(dir, "docs/index.ts"));
+    for (const path of ["app/api/link", "src", "functions/api", "public/.well-known", "public/.claude/skills/verify", ".other/link"]) {
+      mkdirSync(join(dir, path, ".."), { recursive: true });
+      symlinkSync(join(dir, skill), join(dir, path));
+      assert.throws(() => openRepo(dir), ConfigError, path);
+      rmSync(join(dir, path));
+    }
+    mkdirSync(join(dir, ".claude/skills"), { recursive: true });
+    for (const target of [tempDir(t), join(dir, skill), "verify"]) {
+      symlinkSync(target, join(dir, alias));
+      assert.throws(() => openRepo(dir), ConfigError, target);
+      rmSync(join(dir, alias));
+    }
+    symlinkSync(`../../${skill}`, join(dir, alias));
+    if (tracked) git(dir, "add", "-A");
+    symlinkSync(tempDir(t), join(dir, skill, "hidden"));
+    assert.throws(() => openRepo(dir), ConfigError);
+    rmSync(join(dir, skill), { recursive: true });
+    symlinkSync(tempDir(t), join(dir, skill));
+    assert.equal(rimlatch(dir, "snapshot").status, 2);
+  });
+}
+
 test("A Next.js proxy guards only under the export its file name runs, only beside app/, and only when it is the one proxy there", (t) => {
   const guard = (declaration: string): string => `export ${declaration}(req) {\n  await requireUser(req);\n}\nexport const config = { matcher: ["/api/:path*"] };\n`;
   const surface = (files: Files): { guards: string[]; proxies: string[] } => {
