@@ -1,8 +1,8 @@
-import { posix } from "node:path";
+import { posix, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import ts from "typescript";
 import { dottedName, str, walk } from "../ast.js";
-import { cmp, ConfigError, isRecord as isTable, sortedUnique } from "../repo.js";
+import { cmp, ConfigError, isInside, isRecord as isTable, sortedUnique } from "../repo.js";
 import type { WorkerConfig } from "../types.js";
 import { addCorsRule, addEntry, CODE, HTTP_METHODS, isEquality, type Ctx } from "./shared.js";
 
@@ -196,6 +196,22 @@ function workerMethods(sf: ts.SourceFile): string[] {
   return listed.length > 0 ? listed : known([...branched, ...routed, ...registered, "ALL"]);
 }
 
+/** A missing main normally means untracked code. A path into a skipped directory must not look missing. */
+function checkPaths(ctx: Ctx, file: string, block: Table): void {
+  if (!ctx.repo.skillLinks.length) return;
+  const assets = isTable(block.assets) ? block.assets.directory : block.assets;
+  for (const [key, value] of [["main", block.main], ["assets.directory", assets], ["pages_build_output_dir", block.pages_build_output_dir]] as const) {
+    if (typeof value !== "string" || !value) continue;
+    const path = resolve(ctx.repo.dir, posix.dirname(file), value.replaceAll("\\", "/"));
+    for (const link of ctx.repo.skillLinks) {
+      const alias = resolve(ctx.repo.dir, link);
+      if (isInside(alias, path)) {
+        throw new ConfigError(`${file}: refusing ${key} through symlinked directory ${link}`);
+      }
+    }
+  }
+}
+
 export function extractCloudflare(ctx: Ctx): void {
   const entryFiles = new Set<string>();
   for (const file of ctx.repo.files) {
@@ -203,6 +219,7 @@ export function extractCloudflare(ctx: Ctx): void {
       const top = parseWrangler(file, ctx.repo.read(file));
       const envs = isTable(top.env) ? Object.entries(top.env).filter((e): e is [string, Table] => isTable(e[1])) : [];
       for (const [env, block] of [["default", top] as [string, Table], ...envs]) {
+        checkPaths(ctx, file, block);
         ctx.workers.push(workerConfig(file, env, block, top));
         const main = typeof block.main === "string" && block.main !== "" ? resolveMain(ctx, file, block.main) : undefined;
         if (main !== undefined) entryFiles.add(main);
