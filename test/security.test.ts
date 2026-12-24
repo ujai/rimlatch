@@ -143,7 +143,7 @@ test("S3: a re-exported Next.js route stays in the lock, unguarded", () => {
     [
       ["GET", "/api/re", 0],
       ["PUT", "/api/re", 0],
-      ...["DELETE", "GET", "PATCH", "POST", "PUT"].map((method) => [method, "/api/star", 0]),
+      ...["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"].map((method) => [method, "/api/star", 0]),
     ],
   );
 

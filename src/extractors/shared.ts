@@ -38,16 +38,20 @@ export function projectRoots(repo: Repo, config: RegExp, dependency: string): st
   return [...roots].sort();
 }
 
-/** Records an entry, reading guards and abuse controls from `node` (a handler, or a whole file when `opaque`). */
+/**
+ * Records an entry, reading guards and abuse controls from `node` (a handler, or a whole file when `opaque`). With
+ * `handler`, `node` is the outermost call wrapping that function and only its own wrapper chain is read.
+ */
 export function addEntry(
   ctx: Ctx,
   entry: Omit<SurfaceEntry, "guards" | "abuseControls">,
   node: ts.Node,
   proxyGuards: Guard[] = [],
+  handler?: ts.Node,
 ): void {
   const locals = ts.isSourceFile(node) ? new Map<string, ts.Node>() : localDecls(node.getSourceFile());
-  const guards = [...symbolCalls(node, ctx.policy.guardSymbols, locals)].map(([symbol, via]): Guard => ({ symbol, via }));
-  const abuseControls = [...symbolCalls(node, ctx.policy.abuseControlSymbols, locals).keys()];
+  const guards = [...symbolCalls(node, ctx.policy.guardSymbols, locals, handler)].map(([symbol, via]): Guard => ({ symbol, via }));
+  const abuseControls = [...symbolCalls(node, ctx.policy.abuseControlSymbols, locals, handler).keys()];
   ctx.entries.push({ ...entry, guards: [...guards, ...proxyGuards], abuseControls });
 }
 

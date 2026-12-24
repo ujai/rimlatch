@@ -134,18 +134,29 @@ function isReturned(fn: ts.Node): boolean {
  * attributes nothing. A same-file helper is followed where it is called, and what it returns only when that result
  * is the handler or is called in turn. Of the arguments to the wrapping call at `root`, only the wrapped handler is
  * followed: a function, or another wrapping call around one. Any other argument is a value, not code the request runs.
- * A whole file (opaque routing) is read in full.
+ * A whole file (opaque routing) is read in full. With `handler`, a function written inside the calls at `root`
+ * (`wrap(other, withAuth(handler))`), every call between the two is a wrapping call and only the argument holding
+ * `handler` is read: an argument beside it is another handler's code, or a value, and attributes nothing to this one.
+ * Nor is a function declared in such an argument a helper of this handler: a call in it by that name is the file's own
+ * function of the name, or none.
  */
 export function symbolCalls(
   root: ts.Node,
   symbols: readonly string[],
   locals: ReadonlyMap<string, ts.Node>,
+  handler?: ts.Node,
 ): Map<string, "inline" | "wrapper"> {
   const found = new Map<string, "inline" | "wrapper">();
   if (symbols.length === 0) return found;
   const seen = new Set<ts.Node>([root]);
   /** Calls that wrap the handler: `root`, and a same-file wrapping call handed to one (`withLog(inner)`). */
   const wrapping = new Set<ts.Node>([unwrap(root)]);
+  /** The nodes from `handler` up to `root`. */
+  const path = new Set<ts.Node>();
+  for (let node = handler; node !== undefined && node !== root; node = node.parent) {
+    path.add(node);
+    if (ts.isCallExpression(node.parent)) wrapping.add(node.parent);
+  }
   /** The same-file node behind an argument that is a wrapped handler: a function, or a call wrapping one. */
   const wrappedHandler = (arg: ts.Node, depth = 0): ts.Node | undefined => {
     const expr = unwrap(arg);
@@ -156,26 +167,35 @@ export function symbolCalls(
     const wraps = depth < 8 && ts.isCallExpression(target) && target.arguments.some((a) => ts.isFunctionLike(unwrap(a)) || wrappedHandler(a, depth + 1));
     return wraps ? local : undefined;
   };
+  /** Visits the children of `node` that are this handler's: of a call wrapping `handler`, the callee and the argument holding it. */
+  const eachOwnChild = (node: ts.Node, visitChild: (child: ts.Node) => void): void => {
+    const call = handler !== undefined && ts.isCallExpression(node) && wrapping.has(node) ? node : undefined;
+    ts.forEachChild(node, (child) => {
+      if (call === undefined || child === call.expression || path.has(child)) visitChild(child);
+    });
+  };
   const visit = (scope: ts.Node, via: "inline" | "wrapper", returnsRun: boolean): void => {
     const body = unwrap(scope);
     const whole = ts.isSourceFile(body);
     // Functions declared in the scope, followed only from a call that names them. A name declared twice is ambiguous.
     const nested = new Map<string, ts.Node | undefined>();
-    if (!whole) {
-      walk(body, (n) => {
-        if (n === body || !(ts.isFunctionDeclaration(n) || ts.isVariableDeclaration(n)) || !n.name || !ts.isIdentifier(n.name)) return;
+    const declare = (n: ts.Node): void => {
+      if (n !== body && (ts.isFunctionDeclaration(n) || ts.isVariableDeclaration(n)) && n.name && ts.isIdentifier(n.name)) {
         const fn = ts.isFunctionDeclaration(n) ? n : n.initializer && unwrap(n.initializer);
         if (fn && ts.isFunctionLike(fn)) nested.set(n.name.text, nested.has(n.name.text) ? undefined : fn);
-      });
-    }
+      }
+      eachOwnChild(n, declare);
+    };
+    if (!whole) declare(body);
     const follow = (target: ts.Node | undefined, as: "inline" | "wrapper", resultRuns: boolean): void => {
       if (!target || seen.has(target)) return;
       seen.add(target);
       visit(target, as, resultRuns);
     };
     const scan = (node: ts.Node): void => {
+      const call = ts.isCallExpression(node) ? node : undefined;
+      const wraps = call !== undefined && wrapping.has(call);
       if (ts.isCallExpression(node)) {
-        const wraps = wrapping.has(node);
         const name = dottedName(node.expression);
         const hit = name && matchSymbol(name, symbols);
         if (hit && found.get(hit) !== "inline") found.set(hit, wraps ? "wrapper" : via);
@@ -188,14 +208,14 @@ export function symbolCalls(
         }
         if (wraps) {
           for (const arg of node.arguments) {
-            const handler = wrappedHandler(arg);
-            if (!handler) continue;
-            wrapping.add(unwrap(handler));
-            follow(handler, "wrapper", false);
+            const wrapped = handler === undefined || path.has(arg) ? wrappedHandler(arg) : undefined;
+            if (!wrapped) continue;
+            wrapping.add(unwrap(wrapped));
+            follow(wrapped, "wrapper", false);
           }
         }
       }
-      ts.forEachChild(node, (child) => {
+      eachOwnChild(node, (child) => {
         if (whole || !ts.isFunctionLike(child) || runsInPlace(child) || (returnsRun && isReturned(child))) scan(child);
       });
     };

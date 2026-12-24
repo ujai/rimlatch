@@ -47,7 +47,7 @@ test("the lockfile is a deterministic function of the tracked files", () => {
   assert.ok(!lock.includes(dir) && !lock.includes(tmpdir()), "no absolute paths");
   assert.ok(lock.endsWith("}\n"));
   assert.deepEqual(JSON.parse(lock), {
-    schemaVersion: 1,
+    schemaVersion: 2,
     adapters: ["cloudflare-worker", "nextjs"],
     entries: [
       { kind: "route", framework: "nextjs", method: "POST", target: "/api/a/[id]", file: "app/(admin)/api/a/[id]/route.ts", rendered: "server", routing: "file", guards: [{ symbol: "proxy:proxy.ts", via: "proxy" }, { symbol: "requireUser", via: "inline" }], abuseControls: [] },
@@ -60,7 +60,7 @@ test("the lockfile is a deterministic function of the tracked files", () => {
     ],
     headers: [{ file: "public/_headers", pathPattern: "/*", csp: { "default-src": ["'self'"], "script-src": ["'self'", "https://cdn.example"] }, hstsMaxAge: 63072000, xfo: "DENY" }],
     publicEnvKeys: ["BUILD_ID"],
-    scriptOrigins: [{ origin: "https://cdn.jsdelivr.net", file: "public/index.html", pinnedCdn: true, hasSri: true }],
+    scriptOrigins: [{ origin: "https://cdn.jsdelivr.net", path: "/npm/htmx.org@2.0.4/dist/htmx.min.js", file: "public/index.html", pinnedCdn: true, hasSri: true }],
     tenantQueries: { children: { scoped: 1, unscoped: 1 } },
   });
 });
