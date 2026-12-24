@@ -1,0 +1,30 @@
+version: 2
+
+updates:
+  # The dependency list is frozen (AGENTS.md): updates move versions, they never add a package.
+  # Minor and patch releases arrive as one PR; a major gets a PR of its own.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
+
+  # Covers .github/workflows and action.yml. A `uses:` pinned to a full commit SHA is moved to the new release's
+  # SHA, and its trailing `# vX.Y.Z` comment with it.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      actions:
+        patterns: ["*"]

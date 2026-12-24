@@ -29,6 +29,8 @@ Reports are read and answered through the advisory itself. This is a small proje
 - **Extractor and probe gaps that hide something rimlatch says it sees**: a route, proxy, Worker config, script origin or response header that is in a documented shape and is skipped or misread.
 - Reading or writing through a symlink, or outside the project directory, in `snapshot` or `check`.
 
+These five classes are re-tested by hand every quarter: see [MAINTENANCE.md](MAINTENANCE.md#quarterly-review).
+
 ## Out of scope
 
 - Anything listed under [What rimlatch does NOT prove](README.md#what-rimlatch-does-not-prove). Those are documented limits, not vulnerabilities: authorisation logic, guards in other modules, opaque Worker routing, routes that are not extracted.

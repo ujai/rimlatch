@@ -61,14 +61,14 @@ The build must resolve inside the project directory. A failed git listing or an 
 
 ### GitHub Actions
 
-Both examples use tags for readability. Pin each `uses:` reference to a reviewed full commit SHA in CI.
+Both examples use tags for readability. Pin each `uses:` reference to a reviewed full commit SHA in CI; [MAINTENANCE.md](MAINTENANCE.md#releases-and-rollout) says how that pin rolls forward.
 
 ```yaml
 - uses: actions/checkout@v7
   with:
     fetch-depth: 0            # the base ref must be available for the ratchet
     persist-credentials: false
-- uses: ujai/rimlatch@v0
+- uses: ujai/rimlatch@v0           # in CI: a reviewed full commit SHA
   with:
     markdown-output: rimlatch.md   # optional; also written to the job summary
     sarif-output: rimlatch.sarif   # optional; SARIF 2.1.0 for code scanning
@@ -93,7 +93,7 @@ Setting `url` makes the action run `probe` instead of `check`, in a step of its 
 - uses: actions/checkout@v7          # only needed for a policy file
   with:
     persist-credentials: false
-- uses: ujai/rimlatch@v0
+- uses: ujai/rimlatch@v0             # in CI: a reviewed full commit SHA
   with:
     url: https://staging.example.com
     policy: probe/staging.policy.json      # optional; default is rimlatch.policy.json in `dir`
@@ -275,5 +275,13 @@ npm ci
 npm run typecheck
 npm test        # builds, then runs the node:test suites, including the R1-R5 regression repos and the loopback-only probe suite
 ```
+
+A monthly workflow, the upstream canary, snapshots one fixture app per adapter (failing if an expected entry, proxy or Worker config goes missing from the lock), typechecks the Next.js and Astro fixtures against the newest `typescript`, `next` and `astro`, runs `wrangler deploy --dry-run` on the Worker config, and tests rimlatch itself on the newest `typescript`. To run the offline half after a build:
+
+```sh
+node scripts/upstream-canary.mjs --fixtures-only
+```
+
+[MAINTENANCE.md](MAINTENANCE.md) has the rest: the scope gate for a new rule, the automated maintenance, the quarterly review and the release contract.
 
 MIT © 2026 Abu Dzar Ismail
