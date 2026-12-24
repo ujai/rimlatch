@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { extract } from "./extract.js";
 import { loadPolicy, LOCK_FILE, parsePolicy, POLICY_FILE, STARTER_POLICY } from "./policy.js";
 import { cmp, ConfigError, isInside, readAtCommit, readRegularFile, resolveCommit } from "./repo.js";
-import { evaluate, type BuildScan } from "./rules.js";
+import { evaluate, reportStatus, type BuildScan } from "./rules.js";
 import type { Report, ResolvedPolicy, RimLatch } from "./types.js";
 
 export interface CheckOptions {
@@ -91,7 +91,5 @@ export function check(options: CheckOptions): Report {
     build: options.build === undefined ? undefined : scanBuild(dir, options.build, privateEnvKeys),
     today: options.today ?? new Date().toISOString().slice(0, 10),
   });
-  const open = findings.filter((f) => !f.suppressed);
-  const status = open.some((f) => f.severity === "block") ? "block" : open.length > 0 ? "review" : "pass";
-  return { status, base: base ?? null, ratchet: baseLock !== null, findings };
+  return { status: reportStatus(findings), base: base ?? null, ratchet: baseLock !== null, findings };
 }

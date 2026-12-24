@@ -1,6 +1,6 @@
 # rimlatch — Agent Rules
 
-Attack-surface lockfile and security regression gate for TypeScript & Cloudflare web apps. Read `CONTEXT.md` first and use its terms verbatim.
+Attack-surface lockfile and security regression gate for TypeScript & Cloudflare web apps, plus a passive probe of a deployed URL. Read `CONTEXT.md` first and use its terms verbatim.
 
 ## Commands
 
@@ -12,10 +12,10 @@ Attack-surface lockfile and security regression gate for TypeScript & Cloudflare
 1. **Dependencies are frozen**: `typescript`, `smol-toml`, `@types/node`. Nothing else, including dev dependencies.
 2. **Extractors are syntax-only**: `ts.createSourceFile`, never `ts.createProgram`, a type checker or module resolution.
 3. **The lock is deterministic**: a pure function of the tracked files and the policy's symbol lists. No timestamps, line numbers, absolute paths, hashed build chunks or locale-dependent ordering (sort with `cmp` from `src/repo.ts`).
-4. **The CLI is offline**: no network access, ever. The only subprocess is `git`.
+4. **`snapshot` and `check` are offline**: no network access, ever. The only subprocess is `git`. `probe` is the one command that uses the network, and only as follows: `GET` requests to the URL it was given, its redirects and same-origin paths; every target, redirects included, cleared by `assertProbeTarget` (`src/ssrf.ts`) first and its connection pinned to the addresses that call returned; every request bounded by one deadline from DNS resolution to the last body byte, and every body by the byte cap. Nothing `probe` does may be imported by `src/check.ts` or `src/extract.ts`.
 5. **Two severities**: `block` and `review`. `POL001` and `POL002` are never suppressible.
-6. **Exit codes are a contract**: `0` pass or review-only, `1` unsuppressed `block` finding, `2` usage or invalid configuration (`ConfigError`).
-7. **`schemaVersion: 1` shapes are frozen** (`src/types.ts`). A new signal needs a new rule or a schema bump, not a silently added field.
+6. **Exit codes are a contract**: `0` pass or review-only, `1` unsuppressed `block` finding, `2` usage or invalid configuration, or a probe URL that is refused, unreachable or timed out (`ConfigError`).
+7. **`schemaVersion: 1` shapes are frozen** (`src/types.ts`). A new signal needs a new rule or a schema bump, not a silently added field. Probe findings never enter the lock; the policy's `probe` section is read by `probe` alone.
 
 ## Layout
 
@@ -23,10 +23,14 @@ Attack-surface lockfile and security regression gate for TypeScript & Cloudflare
 - `src/extract.ts` — runs the extractors and canonicalises the lock.
 - `src/rules.ts` — every rule, the ratchet and suppression handling.
 - `src/check.ts`, `src/cli.ts`, `src/format.ts` — orchestration, argument parsing, report formats.
+- `src/probe.ts`, `src/ssrf.ts` — the `probe` command: requests and `PROBE*` checks, and the address guard every request passes first.
 - `test/regressions.test.ts` — the R1–R5 acceptance suite. Each case must exit `1` on the bad diff and `0` on the fix, in a real temporary git repository.
+- `test/probe.test.ts` — the `probe` suite. Loopback `node:http` servers only (`--allow-loopback`); a test must never reach an external host.
 
 ## Changing behaviour
 
 - A new rule or extractor signal ships with a regression case proving both the block and the pass.
 - A rule that compares head with base belongs in `RATCHET_RULES` so its suppressions are not reported as unmatched when the ratchet is skipped.
+- A rule only `probe` can fire is named `PROBE*`: `check` leaves its suppressions to `probe`, and `probe` leaves every other rule's to `check`.
+- A new address range or request path in `probe` ships with a test that the guard refuses it before any request is made.
 - Keep `README.md`'s "What rimlatch does NOT prove" section honest when a rule's reach changes.

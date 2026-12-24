@@ -32,7 +32,7 @@ Put the guard back and the same command prints `rimlatch: PASS` and exits `0`. T
        "kind": "route",
 ```
 
-It is a static, offline tool: syntax-only parsing (`ts.createSourceFile`), no type checker, no network, no build step. Two runtime dependencies (`typescript`, `smol-toml`).
+`snapshot` and `check` are static and offline: syntax-only parsing (`ts.createSourceFile`), no type checker, no network, no build step. A third command, [`probe`](#probing-a-deployed-url), is the only one that uses the network: it sends passive `GET` requests to a URL you name. Two runtime dependencies (`typescript`, `smol-toml`).
 
 ## Quick start
 
@@ -49,8 +49,9 @@ Edit `rimlatch.policy.json` so `guardSymbols` and `abuseControlSymbols` name the
 | --- | --- |
 | `rimlatch snapshot [--init] [--dir <path>]` | Writes the canonical `rimlatch.lock.json`. `--init` also writes a starter policy if none exists. |
 | `rimlatch check [--base <git-ref>] [--build <dir>] [--dir <path>] [--format text\|markdown\|sarif\|json]` | Re-extracts head, compares it with the committed lock and with the lock and policy at `<git-ref>`, runs every rule. |
+| `rimlatch probe <url> [--policy <path>] [--dir <path>] [--format text\|markdown\|sarif\|json] [--timeout <ms>] [--max-bytes <n>] [--allow-loopback] [--allow-private]` | Requests a deployed URL and checks its security headers, exposed files, CORS and cookies. See [Probing a deployed URL](#probing-a-deployed-url). |
 
-Exit codes: `0` pass or review-only, `1` an unsuppressed `block` finding, `2` usage or invalid configuration. Without `--base`, or when the base commit has no lockfile yet, the ratchet rules are skipped and the report says so. Only genuine absence skips the ratchet: a `--base` that is not a commit, starts with `-`, or cannot be read from git exits `2`.
+Exit codes: `0` pass or review-only, `1` an unsuppressed `block` finding, `2` usage or invalid configuration, or a probe URL that is refused, unreachable or timed out. Without `--base`, or when the base commit has no lockfile yet, the ratchet rules are skipped and the report says so. Only genuine absence skips the ratchet: a `--base` that is not a commit, starts with `-`, or cannot be read from git exits `2`.
 
 rimlatch never follows symlinks. A symlinked `rimlatch.lock.json` or `rimlatch.policy.json`, a symlinked source or config file, and any symlink under `--build` exit `2`; `--build` must resolve inside the project directory. The lock is written to a temporary file and renamed into place.
 
@@ -101,7 +102,7 @@ The action runs its own CLI at the ref you pin, never an executable named by the
 | `POL001` | review | The policy was weakened, or `publicRoutes` contains a wildcard. Never suppressible. |
 | `POL002` | block | A suppression is expired, too far out, undated, unreasoned, or matches nothing. Never suppressible. |
 
-A `suppressions` entry (`rule`, `target`, `reason`, `expires`) silences matching findings until it expires, at most `maxSuppressionDays` (default 90) ahead.
+A `suppressions` entry (`rule`, `target`, `reason`, `expires`) silences matching findings until it expires, at most `maxSuppressionDays` (default 90) ahead. `check` validates every suppression but leaves the `PROBE*` ones to `probe` to match, and the other way round.
 
 Behaviour worth knowing:
 
@@ -115,6 +116,68 @@ Behaviour worth knowing:
 - `POL001` also reports additions to `allowedPublicEnv`, `allowedWranglerVars` and `allowedScriptOrigins`, a raised `maxSuppressionDays`, and an existing suppression whose `expires` moved later. A suppression is live up to and including its `expires` date.
 - A wrangler config with `pages_build_output_dir` is a Pages project and has no `workers.dev` route to flag.
 
+## Probing a deployed URL
+
+```text
+$ rimlatch probe https://staging.example.com
+rimlatch: BLOCK - 1 blocking, 1 for review, 0 suppressed (probe of https://staging.example.com/)
+BLOCK      PROBE007  https://staging.example.com/.env
+           dotenv file is publicly readable
+REVIEW     PROBE006  https://staging.example.com/
+           no Permissions-Policy header
+```
+
+`probe` follows up to five redirects from `<url>` to a landing response and judges that. It never reads or writes the lock, and `snapshot` and `check` never call it.
+
+| Rule | Severity | Fires when |
+| --- | --- | --- |
+| `PROBE001` | block | No `Content-Security-Policy`, or it allows `'unsafe-eval'` (`script-src`, else `default-src`) or scripts from `*` (`script-src-elem`, else `script-src`, else `default-src`). Report-Only does not count. |
+| `PROBE002` | block | On `https:` only: no `Strict-Transport-Security`, no single well-formed `max-age=<digits>` directive in it, or a `max-age` below `minHstsMaxAge` (default 15552000, 180 days). |
+| `PROBE003` | block | A CSP `frame-ancestors` that allows `*`, whatever `X-Frame-Options` says; or, with no `frame-ancestors` at all, no `X-Frame-Options: DENY`/`SAMEORIGIN`. |
+| `PROBE004` | review | `X-Content-Type-Options` is not `nosniff`. |
+| `PROBE005` | review | `Referrer-Policy` is missing, names no policy a browser recognises, or the last one it recognises is `unsafe-url`. |
+| `PROBE006` | review | `Permissions-Policy` is missing. |
+| `PROBE007` | block | `/.env` answers 200 with `KEY=VALUE` lines, or `/.git/HEAD` with `ref: refs/...` or a 40-hex commit. |
+| `PROBE008` | block | A sourcemap answers 200 with `"version": 3` and `"sources"`: the landing response's `SourceMap` / `X-SourceMap` header, and `<src>.map` for its first five distinct same-origin `<script src>`. |
+| `PROBE009` | block | A `GET` with `Origin: https://rimlatch-probe-untrusted.invalid` gets that origin back in `Access-Control-Allow-Origin` together with `Access-Control-Allow-Credentials: true` (exactly `true`; the value is case-sensitive). Also `*` with `true`: an invalid combination browsers refuse for credentialed requests, and a sign the CORS setup is wrong. |
+| `PROBE010` | review | The same origin is reflected without credentials. |
+| `PROBE011` | block | A `Set-Cookie` without `Secure` on an `https:` response, or with `SameSite=None` and no `Secure`. |
+| `PROBE012` | review | A `Set-Cookie` without `HttpOnly`, or without a `SameSite` of `Strict`, `Lax` or `None`. Cookies set by redirects on the way are included. |
+
+A finding's target is the URL without its query string (`https://host/path`, or `https://host/path cookie <name>`), which is what a suppression's `target` glob matches. An exposed file is recognised by its body alone: an HTML page is never one, so an SPA catch-all or a soft 404 that answers 200 for every path raises nothing, and a real dotenv, Git HEAD or sourcemap is reported even when it is served as `text/html`.
+
+Safety, since the URL may come from a pull request or a config file:
+
+- Only `http:` and `https:`, no credentials in the URL, `GET` only. Every URL is held to this, a redirect or a sourcemap on an origin already probed included.
+- The host is resolved with `dns.lookup(host, { all: true })` and refused if **any** address is loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) or reserved (link-local and cloud metadata `169.254.0.0/16` and `fe80::/10`, CGNAT `100.64.0.0/10`, unspecified `0.0.0.0/8` and `::`, multicast). An IPv4-mapped, IPv4-compatible or NAT64 IPv6 address is judged as the IPv4 address inside it.
+- `--allow-loopback` opens loopback only; `--allow-private` opens private and loopback. No flag opens the reserved ranges.
+- The connection is pinned: requests go through `node:http` / `node:https` with a resolver that answers only with the addresses the guard just cleared, so a DNS answer that changes afterwards (DNS rebinding) cannot move a request. The hostname still supplies the `Host` header, TLS SNI and the name the certificate is verified against.
+- Redirects are followed by hand, at most five, and every target passes the same guard before it is requested.
+- Each request has one deadline (`--timeout`, default 8000 ms, at most 2147483647) that starts before DNS resolution and covers resolution, connection, headers and body. Each body is read up to `--max-bytes` (default 262144) and then dropped. A request that fails or times out, the sensitive-path requests included, exits `2` rather than passing, and the first one to fail cancels the others still in flight.
+
+The optional `probe` section of `rimlatch.policy.json` (found in `--dir`, or named with `--policy`) adjusts the checks; an unknown key exits `2`:
+
+```json
+{
+  "schemaVersion": 1,
+  "probe": {
+    "minHstsMaxAge": 31536000,
+    "requireCsp": true,
+    "requireHsts": true,
+    "requirePermissionsPolicy": false,
+    "checkSensitivePaths": true,
+    "checkCors": true,
+    "checkCookies": true,
+    "ignorePaths": ["/.git/HEAD", "/assets/*.map"]
+  },
+  "suppressions": [
+    { "rule": "PROBE003", "target": "https://staging.example.com/", "reason": "framed by the partner portal", "expires": "2027-02-01" }
+  ]
+}
+```
+
+`ignorePaths` are path globs the sensitive-path check never requests. Suppressions follow the same rules as for `check`, `POL002` included: a `PROBE*` suppression that is expired, undated, unreasoned or matches nothing in this probe blocks, so keep one policy file per probed site.
+
 ## What rimlatch does NOT prove
 
 rimlatch is a regression gate over *declared, syntactic* signals. It tells you a guard call disappeared; it cannot tell you the guard was right. Specifically:
@@ -124,7 +187,9 @@ rimlatch is a regression gate over *declared, syntactic* signals. It tells you a
 - **It does not follow imports or types.** Guards are matched by name within the handler and its same-file helpers. A guard buried in another module, or a function that merely shares a guard's name, is invisible or misread. Name your guards in the policy.
 - **It does not understand opaque routing.** For a Worker, guards and abuse controls are attributed to the whole file, not to individual paths. A 405 guard clause inside one helper is taken as the Worker's method list, even if another path skips it.
 - **It does not resolve re-exports or symlinks.** A re-exported handler is listed without guards, and a symlinked source file stops the run instead of being read.
-- **It does not run your app.** No runtime behaviour, no deployed configuration, no WAF or rate-limit rules set in a dashboard, no dependency vulnerabilities.
+- **`snapshot` and `check` do not run your app.** No runtime behaviour, no deployed configuration, no WAF or rate-limit rules set in a dashboard, no dependency vulnerabilities.
+- **`probe` sees one anonymous `GET` of one URL.** It does not log in, crawl, submit forms, send `OPTIONS` preflights or try other methods, so headers, cookies and CORS on other paths, behind authentication or on write handlers go unseen. It looks for two well-known files and a handful of sourcemaps, not for every backup, dump or admin path. A header being present says nothing about whether its value is right for your app: a CSP that passes can still allow an injectable origin.
+- **`probe`'s SSRF guard judges addresses, not what answers on them.** Each connection is pinned to the addresses the guard cleared, so DNS rebinding cannot move a request. But a public address that forwards to an internal service, or a network that routes a public-looking range internally, looks public to the guard. Prefer running `probe` from CI over a machine inside a private network.
 
 Treat a pass as "nothing we lock got weaker", never as "this app is secure".
 
@@ -137,7 +202,7 @@ Treat a pass as "nothing we lock got weaker", never as "this app is secure".
 ```sh
 npm ci
 npm run typecheck
-npm test        # builds, then runs the node:test suites, including the R1-R5 regression repos
+npm test        # builds, then runs the node:test suites, including the R1-R5 regression repos and the loopback-only probe suite
 ```
 
 MIT © 2026 Abu Dzar Ismail

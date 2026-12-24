@@ -1,6 +1,6 @@
 import { globMatch, isSecretShaped, LOCK_FILE, matchesAny, POLICY_FILE } from "./policy.js";
 import { canonicalJson, cmp } from "./repo.js";
-import type { Finding, ResolvedPolicy, Severity, Suppression, SurfaceEntry, RimLatch } from "./types.js";
+import type { Finding, Report, ResolvedPolicy, Severity, Suppression, SurfaceEntry, RimLatch } from "./types.js";
 
 export const RULES: Record<string, { severity: Severity; title: string }> = {
   SURF001: { severity: "block", title: "Lockfile missing or out of sync with the code" },
@@ -16,7 +16,22 @@ export const RULES: Record<string, { severity: Severity; title: string }> = {
   STATIC001: { severity: "review", title: "Third-party script changed or unpinned" },
   POL001: { severity: "review", title: "Policy weakened" },
   POL002: { severity: "block", title: "Invalid suppression" },
+  PROBE001: { severity: "block", title: "Content-Security-Policy missing or unsafe" },
+  PROBE002: { severity: "block", title: "Strict-Transport-Security missing or too short" },
+  PROBE003: { severity: "block", title: "No clickjacking protection" },
+  PROBE004: { severity: "review", title: "X-Content-Type-Options is not nosniff" },
+  PROBE005: { severity: "review", title: "Referrer-Policy missing or unsafe" },
+  PROBE006: { severity: "review", title: "Permissions-Policy missing" },
+  PROBE007: { severity: "block", title: "Sensitive file publicly readable" },
+  PROBE008: { severity: "block", title: "Sourcemap publicly readable" },
+  PROBE009: { severity: "block", title: "CORS trusts any origin with credentials" },
+  PROBE010: { severity: "review", title: "CORS reflects an untrusted origin" },
+  PROBE011: { severity: "block", title: "Cookie can travel without Secure" },
+  PROBE012: { severity: "review", title: "Cookie missing HttpOnly or SameSite" },
 };
+
+/** Rules only `rimlatch probe` can fire; `check` never sees their findings. */
+export const isProbeRule = (rule: string): boolean => rule.startsWith("PROBE");
 
 /** Policy findings cannot be waved through by the policy they report on. */
 const NEVER_SUPPRESSIBLE = new Set(["POL001", "POL002"]);
@@ -64,6 +79,45 @@ function suppressionProblem(s: Suppression, maxDays: number, today: string): str
   if (s.expires < today) return `expired on ${s.expires}`;
   const days = Math.round((expires - Date.parse(`${today}T00:00:00Z`)) / 86_400_000);
   return days > maxDays ? `expires in ${days} days, beyond maxSuppressionDays (${maxDays})` : undefined;
+}
+
+/**
+ * Marks the findings each valid suppression covers and adds a `POL002` for every invalid one.
+ * `unmatchedIsStale` says whether a suppression of that rule proves anything by matching nothing in this run.
+ */
+export function applySuppressions(
+  findings: Finding[],
+  policy: Pick<ResolvedPolicy, "suppressions" | "maxSuppressionDays">,
+  today: string,
+  file: string,
+  unmatchedIsStale: (rule: string) => boolean,
+): void {
+  const invalid = (target: string, message: string): void => {
+    findings.push({ rule: "POL002", severity: RULES.POL002.severity, target, message, file });
+  };
+  for (const s of policy.suppressions) {
+    const label = `suppression ${s.rule} ${s.target}`;
+    const problem = suppressionProblem(s, policy.maxSuppressionDays, today);
+    if (problem) {
+      invalid(label, problem);
+      continue;
+    }
+    const hits = findings.filter((f) => f.rule === s.rule && globMatch(s.target, f.target));
+    for (const f of hits) f.suppressed = { reason: s.reason, expires: s.expires };
+    if (hits.length === 0 && unmatchedIsStale(s.rule)) invalid(label, "matches zero findings; remove it");
+  }
+}
+
+export const findingOrder = (a: Finding, b: Finding): number => cmp(a.rule, b.rule) || cmp(a.target, b.target) || cmp(a.message, b.message);
+
+export function reportStatus(findings: readonly Finding[]): Report["status"] {
+  let status: Report["status"] = "pass";
+  for (const f of findings) {
+    if (f.suppressed) continue;
+    if (f.severity === "block") return "block";
+    status = "review";
+  }
+  return status;
 }
 
 export function evaluate(input: RuleInput): Finding[] {
@@ -196,18 +250,8 @@ export function evaluate(input: RuleInput): Finding[] {
     );
   }
 
-  // --- Suppressions ------------------------------------------------------------------------------
-  for (const s of policy.suppressions) {
-    const label = `suppression ${s.rule} ${s.target}`;
-    const problem = suppressionProblem(s, policy.maxSuppressionDays, input.today);
-    if (problem) {
-      add("POL002", label, problem, POLICY_FILE);
-      continue;
-    }
-    const hits = findings.filter((f) => f.rule === s.rule && globMatch(s.target, f.target));
-    for (const f of hits) f.suppressed = { reason: s.reason, expires: s.expires };
-    if (hits.length === 0 && (base || !RATCHET_RULES.has(s.rule))) add("POL002", label, "matches zero findings; remove it", POLICY_FILE);
-  }
+  // A probe suppression is judged by `rimlatch probe`, the only command that can produce its finding.
+  applySuppressions(findings, policy, input.today, POLICY_FILE, (rule) => !isProbeRule(rule) && (base !== null || !RATCHET_RULES.has(rule)));
 
-  return findings.sort((a, b) => cmp(a.rule, b.rule) || cmp(a.target, b.target) || cmp(a.message, b.message));
+  return findings.sort(findingOrder);
 }

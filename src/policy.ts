@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { ConfigError, isRecord, readRegularFile } from "./repo.js";
-import type { ResolvedPolicy, Suppression } from "./types.js";
+import type { ResolvedPolicy, ResolvedProbePolicy, Suppression } from "./types.js";
 
 export const LOCK_FILE = "rimlatch.lock.json";
 export const POLICY_FILE = "rimlatch.policy.json";
@@ -19,7 +19,25 @@ export const STARTER_POLICY: ResolvedPolicy = {
   suppressions: [],
 };
 
-export function parsePolicy(text: string, source = POLICY_FILE): ResolvedPolicy {
+export const DEFAULT_PROBE_POLICY: ResolvedProbePolicy = {
+  minHstsMaxAge: 15_552_000,
+  requireCsp: true,
+  requireHsts: true,
+  requirePermissionsPolicy: true,
+  checkSensitivePaths: true,
+  checkCors: true,
+  checkCookies: true,
+  ignorePaths: [],
+};
+
+/** What `rimlatch probe` reads from a policy file. */
+export interface ProbePolicyFile {
+  probe: ResolvedProbePolicy;
+  suppressions: Suppression[];
+  maxSuppressionDays: number;
+}
+
+function policyRecord(text: string, source: string): Record<string, unknown> {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
@@ -27,7 +45,10 @@ export function parsePolicy(text: string, source = POLICY_FILE): ResolvedPolicy 
     throw new ConfigError(`${source}: invalid JSON (${(err as Error).message})`);
   }
   if (!isRecord(raw) || raw.schemaVersion !== 1) throw new ConfigError(`${source}: schemaVersion must be 1`);
-  const policy = raw;
+  return raw;
+}
+
+function resolvePolicy(policy: Record<string, unknown>, source: string): ResolvedPolicy {
   const strings = (key: keyof ResolvedPolicy, fallback: string[] = []): string[] => {
     const value = policy[key];
     if (value === undefined) return fallback;
@@ -62,6 +83,36 @@ export function parsePolicy(text: string, source = POLICY_FILE): ResolvedPolicy 
       return { rule: item.rule, target: item.target, reason: text(item.reason), expires: text(item.expires) };
     }),
   };
+}
+
+export function parsePolicy(text: string, source = POLICY_FILE): ResolvedPolicy {
+  return resolvePolicy(policyRecord(text, source), source);
+}
+
+/** The `probe` section, strictly: a misspelt key must not silently restore a default. */
+function probeSection(value: unknown, source: string): ResolvedProbePolicy {
+  if (value === undefined) return DEFAULT_PROBE_POLICY;
+  if (!isRecord(value)) throw new ConfigError(`${source}: probe must be an object`);
+  const probe: Record<string, unknown> = { ...DEFAULT_PROBE_POLICY };
+  for (const [key, given] of Object.entries(value)) {
+    if (!Object.hasOwn(DEFAULT_PROBE_POLICY, key)) throw new ConfigError(`${source}: unknown probe key "${key}"`);
+    const fallback = DEFAULT_PROBE_POLICY[key as keyof ResolvedProbePolicy];
+    const [valid, want] = Array.isArray(fallback)
+      ? [Array.isArray(given) && given.every((v) => typeof v === "string"), "an array of strings"]
+      : typeof fallback === "number"
+        ? [Number.isInteger(given) && (given as number) >= 0, "a non-negative integer"]
+        : [typeof given === "boolean", "a boolean"];
+    if (!valid) throw new ConfigError(`${source}: probe.${key} must be ${want}`);
+    probe[key] = given;
+  }
+  return probe as unknown as ResolvedProbePolicy;
+}
+
+/** The whole file must be a valid policy: `probe` shares its suppressions with `check`. */
+export function parseProbePolicy(text: string, source = POLICY_FILE): ProbePolicyFile {
+  const raw = policyRecord(text, source);
+  const { suppressions, maxSuppressionDays } = resolvePolicy(raw, source);
+  return { probe: probeSection(raw.probe, source), suppressions, maxSuppressionDays };
 }
 
 /** The working-tree policy; the starter policy only when the repo has none. An unreadable or symlinked policy is a `ConfigError`. */

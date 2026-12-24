@@ -11,8 +11,14 @@ function summary(report: Report): string {
   const open = report.findings.filter((f) => !f.suppressed);
   const blocking = open.filter((f) => f.severity === "block").length;
   const suppressed = report.findings.length - open.length;
-  const ratchet = report.ratchet ? `ratchet vs ${report.base}` : report.base ? `no lockfile at ${report.base}: ratchet skipped` : "no --base: ratchet skipped";
-  return `${blocking} blocking, ${open.length - blocking} for review, ${suppressed} suppressed (${ratchet})`;
+  const scope = report.probe
+    ? `probe of ${report.probe.finalUrl}`
+    : report.ratchet
+      ? `ratchet vs ${report.base}`
+      : report.base
+        ? `no lockfile at ${report.base}: ratchet skipped`
+        : "no --base: ratchet skipped";
+  return `${blocking} blocking, ${open.length - blocking} for review, ${suppressed} suppressed (${scope})`;
 }
 
 const label = (f: Finding): string => (f.suppressed ? "suppressed" : f.severity);
