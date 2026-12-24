@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import type { IncomingMessage } from "node:http";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { classifyAddress, ConfigError, DEFAULT_PROBE_POLICY, inspectCookies, inspectHeaders, probe, type ProbeOptions, type Report } from "../src/index.js";
+import { classifyAddress, ConfigError, DEFAULT_PROBE_POLICY, inspectCookies, inspectHeaders, probe as pinnedProbe, type ProbeOptions, type Report } from "../src/index.js";
+import { probeWithFetch } from "../src/probe.js";
 import { HARDENED, isoDate, makeRepo, PAGE, POLICY, rimlatch, rimlatchAsync, serve, site, tempDir, TEXT, type Handler } from "./helpers.js";
+
+/** The package's `probe`, or the same run over a stand-in transport when `fetch` is given: a seam `ProbeOptions` does not have. */
+const probe = ({ fetch: transport, ...options }: ProbeOptions & { fetch?: typeof fetch }): Promise<Report> =>
+  transport === undefined ? pinnedProbe(options) : probeWithFetch(options, transport);
 
 /** In-process probe of a loopback server, reading no policy unless `options.dir` holds one. */
 const run = (t: TestContext, url: string, options: Partial<ProbeOptions> = {}): Promise<Report> =>
@@ -75,7 +80,7 @@ test("PROBE003: an enforced frame-ancestors is judged alone, and X-Frame-Options
     inspectHeaders(new URL("http://app.test/"), new Headers({ ...HARDENED, ...headers }))
       .filter((f) => f.rule === "PROBE003")
       .map((f) => f.message);
-  const wildcard = ["CSP frame-ancestors allows any origin (*)"];
+  const wildcard = ["CSP frame-ancestors lets any site frame the page (*)"];
   assert.deepEqual(framing({ "content-security-policy": "default-src 'self'; frame-ancestors *", "x-frame-options": "DENY" }), wildcard);
   assert.deepEqual(framing({ "content-security-policy": "frame-ancestors *, frame-ancestors https://partner.test *", "x-frame-options": "SAMEORIGIN" }), wildcard);
   // Every policy is enforced, so one that restricts framing is enough, whatever X-Frame-Options says.
@@ -265,6 +270,101 @@ test("PROBE009/010: reflecting an untrusted Origin blocks with credentials and i
   assert.deepEqual(hits(await run(t, (await serve(t, cors(reflect, " true "))).url), "PROBE009"), ["PROBE009 /: reflects an untrusted Origin with Access-Control-Allow-Credentials: true"]);
   assert.deepEqual(hits(await run(t, (await serve(t, cors(star, false))).url)), []);
   assert.deepEqual(hits(await run(t, (await serve(t, cors(() => "https://app.test", true))).url)), []);
+});
+
+test("PROBE: the package's probe has no transport option, so a fetch handed to it is never called", async (t) => {
+  const { url, seen } = await serve(t, site({ "/": {} }));
+  const transport = countingFetch();
+  const report = await pinnedProbe({ url, dir: tempDir(t), allowLoopback: true, fetch: transport.fetch } as ProbeOptions);
+  assert.equal(report.status, "pass");
+  assert.equal(transport.calls(), 0);
+  assert.ok(seen.includes("GET /"), "the request went over the pinned transport");
+});
+
+test("PROBE009: Access-Control-Allow-Origin: null blocks with credentials and is nothing without", async (t) => {
+  const cors = (credentials: string | undefined): Handler => (_req, res) => {
+    res.writeHead(200, { ...HARDENED, "access-control-allow-origin": "null", ...(credentials === undefined ? {} : { "access-control-allow-credentials": credentials }) });
+    res.end(PAGE);
+  };
+  assert.deepEqual(hits(await run(t, (await serve(t, cors("true"))).url)), [
+    "PROBE009 /: Access-Control-Allow-Origin: null with Access-Control-Allow-Credentials: true (any site can send Origin: null from a sandboxed iframe)",
+  ]);
+  for (const harmless of [undefined, "false", "TRUE"]) assert.deepEqual(hits(await run(t, (await serve(t, cors(harmless))).url)), [], String(harmless));
+});
+
+test("PROBE003: a scheme-wide frame-ancestors is any origin, and repeated X-Frame-Options are read as a browser reads them", () => {
+  const framing = (csp: string | undefined, ...xfo: string[]): string[] => {
+    const headers = new Headers({ ...HARDENED, "content-security-policy": `default-src 'self'${csp === undefined ? "" : `; ${csp}`}` });
+    for (const value of xfo) headers.append("x-frame-options", value);
+    return inspectHeaders(new URL("https://app.test/"), headers, { ...DEFAULT_PROBE_POLICY, requireHsts: false }).map((f) => `${f.rule} ${f.message}`);
+  };
+  const any = (source: string): string[] => [`PROBE003 CSP frame-ancestors lets any site frame the page (${source})`];
+  // A port or a trailing slash narrows nothing: an attacker serves on whichever port the source names.
+  for (const source of ["https://*:443", "https://*/", "https://*:443/", "*:443", "*:*", "http://*:8080"]) assert.deepEqual(framing(`frame-ancestors ${source}`), any(source), source);
+  for (const source of ["https://*.partner.test:443", "https://partner.test/", "https://*:port"]) assert.deepEqual(framing(`frame-ancestors ${source}`), [], source);
+  assert.deepEqual(framing("frame-ancestors https:", "DENY"), any("https:"));
+  assert.deepEqual(framing("frame-ancestors 'self' HTTP: https://partner.test"), any("http:"));
+  assert.deepEqual(framing("frame-ancestors https://*"), any("https://*"));
+  assert.deepEqual(framing("frame-ancestors http://*:*"), any("http://*:*"));
+  // Both policies are enforced and each is open to all; the narrower of the two is what is left.
+  assert.deepEqual(framing("frame-ancestors *, frame-ancestors https:"), any("https:"));
+  assert.deepEqual(framing("frame-ancestors https://partner.test https://*.partner.test"), []);
+  assert.deepEqual(framing("frame-ancestors https:, frame-ancestors 'self'"), []);
+  assert.deepEqual(framing("frame-ancestors https://https:"), [], "a host is not a scheme");
+  // Policies that are each open to any host, but on no scheme and port in common, admit no ancestor between them.
+  for (const csp of [
+    "frame-ancestors https://*:443, frame-ancestors https://*:8443",
+    "frame-ancestors https://*, frame-ancestors *:8443",
+    "frame-ancestors https://*:8443/, frame-ancestors https:, frame-ancestors https://*:9443",
+    "frame-ancestors *:80, frame-ancestors https://*",
+  ]) {
+    assert.deepEqual(framing(csp), [], csp);
+  }
+  // One scheme and port granted by every policy is enough: the default port is 443 or 80 whether written or not,
+  // a bare scheme or `:*` is every port, and `http` also matches `https`.
+  assert.deepEqual(framing("frame-ancestors https://*:443 https://*:8443, frame-ancestors https://*:8443/"), any("https://*:8443"));
+  assert.deepEqual(framing("frame-ancestors https://*, frame-ancestors https://*:443/, frame-ancestors *"), any("https://*"));
+  assert.deepEqual(framing("frame-ancestors https:, frame-ancestors *:8443, frame-ancestors https://*:*"), any("https:"));
+  assert.deepEqual(framing("frame-ancestors http://*:8443, frame-ancestors https://*:8443"), any("http://*:8443"));
+  assert.deepEqual(framing("frame-ancestors http://*, frame-ancestors https://*:0443"), any("http://*"));
+  assert.deepEqual(framing("frame-ancestors http:, frame-ancestors https:"), any("http:"));
+  // A source without a scheme takes the page's: on an `http:` page `*:80` reaches `https:` ancestors on 443 too.
+  const onHttp = inspectHeaders(new URL("http://app.test/"), new Headers({ ...HARDENED, "content-security-policy": "default-src 'self'; frame-ancestors *:80, frame-ancestors https://*" }));
+  assert.deepEqual(onHttp.map((f) => `${f.rule} ${f.message}`), any("*:80"));
+
+  const unprotected = ["PROBE003 no X-Frame-Options (DENY or SAMEORIGIN) and no CSP frame-ancestors"];
+  // Distinct values that include ALLOWALL conflict, and a browser refuses to frame on a conflict.
+  const conflicting = [["ALLOW-FROM https://partner.test, ALLOWALL"], ["ALLOWALL", "DENY"], ["allowall", "bogus"], ["ALLOWALL,"]];
+  for (const values of [["DENY", "DENY"], ["DENY, DENY"], ["SAMEORIGIN", "sameorigin"], ["DENY", "SAMEORIGIN"], ["sameorigin , ALLOW-FROM https://partner.test"], ["DENY,"], ...conflicting]) {
+    assert.deepEqual(framing(undefined, ...values), [], JSON.stringify(values));
+  }
+  // One distinct value that is not DENY or SAMEORIGIN, however often repeated, or several that are all unrecognised.
+  for (const values of [[], ["ALLOWALL"], ["ALLOWALL", "allowall"], ["ALLOW-FROM https://a.test", "ALLOW-FROM https://b.test"], ["DENY SAMEORIGIN"], ["deny;"], [","]]) {
+    assert.deepEqual(framing(undefined, ...values), unprotected, JSON.stringify(values));
+  }
+});
+
+test("PROBE013: a __Host- or __Secure- cookie that breaks its prefix is for review; one that keeps it is not", async (t) => {
+  const prefixed = (url: string, ...cookies: string[]): string[] =>
+    inspectCookies(new URL(url), cookies.map((cookie) => `${cookie}; HttpOnly; SameSite=Lax`)).map((f) => `${f.rule} ${f.target.split(" ").at(-1)}: ${f.message}`);
+
+  assert.deepEqual(prefixed("https://app.test/", "__Host-sid=1; Secure; Path=/", "__Secure-sid=1; Secure", "__Secure-wide=1; Secure; Domain=app.test; Path=/admin", "__host-lower=1; secure; path=/", "__Hostess=1; Secure"), []);
+  assert.deepEqual(prefixed("http://app.test/", "__Host-sid=1; Path=/", "__Secure-sid=1", "__HOST-sid=1; Secure; Path=/app", "__Host-sid=1; Secure", "__Host-sid=1; Secure; Path=/; Domain=app.test"), [
+    "PROBE013 __Host-sid: __Host- prefix without Secure",
+    "PROBE013 __Secure-sid: __Secure- prefix without Secure",
+    "PROBE013 __HOST-sid: __Host- prefix without Path=/",
+    "PROBE013 __Host-sid: __Host- prefix without Path=/",
+    "PROBE013 __Host-sid: __Host- prefix with a Domain attribute",
+  ]);
+  // An attribute's value is everything after its first `=`: `Path=/=x` is not `Path=/`.
+  assert.deepEqual(prefixed("https://app.test/", "__Host-sid=1; Secure; Path=/=x", "__Host-ok=1; Secure; Path = /"), ["PROBE013 __Host-sid: __Host- prefix without Path=/"]);
+  // On https the missing Secure is the blocking finding it always was, with the broken prefix beside it.
+  assert.deepEqual(prefixed("https://app.test/", "__Secure-sid=1"), ["PROBE013 __Secure-sid: __Secure- prefix without Secure", "PROBE011 __Secure-sid: missing Secure on an https response"]);
+
+  const { url } = await serve(t, site({ "/": { headers: { "set-cookie": ["__Host-sid=1; Secure; HttpOnly; SameSite=Lax; Path=/; Domain=127.0.0.1"] } } }));
+  const out = await rimlatchAsync(tempDir(t), "probe", url, "--allow-loopback");
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, /^rimlatch: REVIEW - 0 blocking, 1 for review, 0 suppressed[^\n]*\nREVIEW     PROBE013  http:\/\/127\.0\.0\.1:\d+\/ cookie __Host-sid\n +__Host- prefix with a Domain attribute\n$/);
 });
 
 test("PROBE011/012: insecure Set-Cookie flags are reported per cookie", async (t) => {

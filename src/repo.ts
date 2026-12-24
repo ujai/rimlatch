@@ -6,7 +6,16 @@ import { basename, dirname, join, sep } from "node:path";
 /** Usage or configuration problem: the CLI maps it to exit code 2. */
 export class ConfigError extends Error {}
 
-const IGNORED_DIRS = new Set(["node_modules", ".git", "dist", ".next", ".astro", ".wrangler"]);
+/** Never source. A plain directory has no ignore rules to keep these out of the walk, so it skips them at any depth. */
+const DEPENDENCY_DIRS = new Set(["node_modules", ".git"]);
+/** Build output only where a build writes it: directly beneath the repo root or a framework root. */
+const BUILD_DIRS = new Set(["dist", ".next", ".astro", ".wrangler"]);
+/**
+ * A directory holding one of these, as a regular file, is a framework root. In a git listing, dependency and build
+ * directories alike are skipped only directly beneath the repo root or a framework root: a bare `package.json` does
+ * not make the `dist/` beside it invisible, and a tracked file is not hidden by the name of a directory above it.
+ */
+const FRAMEWORK_CONFIG = /^(?:(?:next|astro)\.config\.[cm]?[jt]s|wrangler(?:\.[^/]+)?\.(?:toml|jsonc|json))$/;
 const WALK_FILE_LIMIT = 20_000;
 const WALK_DEPTH_LIMIT = 12;
 /** Files an extractor may read. A symlink with one of these names is refused rather than skipped, so a route cannot hide behind one. */
@@ -142,13 +151,13 @@ function walk(dir: string): string[] {
   const files: string[] = [];
   const visit = (rel: string, depth: number): void => {
     const items = readdirSync(join(dir, rel), { withFileTypes: true });
-    const project = !rel || items.some((item) => item.name === "package.json" && item.isFile());
+    const project = !rel || items.some((item) => item.isFile() && FRAMEWORK_CONFIG.test(item.name));
     for (const item of items) {
       const path = rel ? `${rel}/${item.name}` : item.name;
       if (item.isFile() || item.isSymbolicLink()) {
         if (files.length >= WALK_FILE_LIMIT) throw new ConfigError(`more than ${WALK_FILE_LIMIT} files in ${dir}`);
         files.push(path);
-      } else if (item.isDirectory() && !(project && IGNORED_DIRS.has(item.name))) {
+      } else if (item.isDirectory() && !DEPENDENCY_DIRS.has(item.name) && !(project && BUILD_DIRS.has(item.name))) {
         if (depth >= WALK_DEPTH_LIMIT) throw new ConfigError(`${path}: deeper than ${WALK_DEPTH_LIMIT} directories`);
         visit(path, depth + 1);
       }
@@ -190,15 +199,20 @@ export function openRepo(dir: string): Repo {
     }
   }
   const raw = listed.status === 0 ? listed.stdout.split("\0") : walk(root);
+  // The listing still names tracked files deleted from the working tree: a config that is gone roots nothing.
   const projects = new Set([""]);
-  for (const file of raw) if (file.endsWith("/package.json")) projects.add(file.slice(0, -"package.json".length));
+  for (const file of raw) {
+    const slash = file.lastIndexOf("/") + 1;
+    if (slash > 0 && FRAMEWORK_CONFIG.test(file.slice(slash)) && lstatOrNull(join(root, file), file)?.isFile()) projects.add(file.slice(0, slash));
+  }
   const checked = new Set<string>();
   const files = sortedUnique(raw).filter((file) => {
     if (!file) return false;
     for (let at = 0, slash = file.indexOf("/"); slash !== -1; at = slash + 1, slash = file.indexOf("/", at)) {
       const parent = file.slice(0, slash);
       if (checked.has(parent)) continue;
-      if (IGNORED_DIRS.has(file.slice(at, slash)) && projects.has(file.slice(0, at))) return false;
+      const name = file.slice(at, slash);
+      if ((DEPENDENCY_DIRS.has(name) || BUILD_DIRS.has(name)) && projects.has(file.slice(0, at))) return false;
       if (lstatOrNull(join(root, parent), parent)?.isSymbolicLink()) throw new ConfigError(`${parent}: refusing a symlinked directory`);
       checked.add(parent);
     }

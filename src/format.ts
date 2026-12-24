@@ -8,12 +8,24 @@ export type Format = (typeof FORMATS)[number];
 
 const HOMEPAGE = "https://github.com/ujai/rimlatch";
 
-const clean = (value: string): string => stripVTControlCharacters(value).replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
-const cell = (value: string): string => clean(value).replace(/[\\|`<>&[\]]/g, (c) => `&#${c.charCodeAt(0)};`);
+/** Bidi controls reorder what a reader sees (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069): dropped outright. */
+const BIDI = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+/** Control characters and the Unicode line and paragraph separators, each of which can start a new line: one space. */
+const BREAKS = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/g;
+const clean = (value: string): string => stripVTControlCharacters(value).replace(BREAKS, " ").replace(BIDI, "");
 
+/** Characters that end a table cell or code span, or open HTML, an entity or a link. */
+const STRUCTURE = /[\\|`<>&[\]]/g;
+/** The same, plus emphasis, strikethrough and `@`: none of them is inert in running text. */
+const INLINE = /[\\|`<>&[\]*_~@]/g;
+/** A numeric entity; `@` is also followed by a zero-width space, since a mention is linked after entities are decoded. */
+const entity = (c: string): string => (c === "@" ? "&#64;&#8203;" : `&#${c.charCodeAt(0)};`);
+const cell = (value: string): string => clean(value).replace(INLINE, entity);
+
+/** A code span when nothing in `value` could end one early, where emphasis and mentions are inert; escaped `<code>` otherwise. */
 function code(value: string): string {
-  const escaped = cell(value);
-  return escaped === value && value !== "" ? `\`${value}\`` : `<code>${escaped}</code>`;
+  const intact = value !== "" && clean(value).replace(STRUCTURE, entity) === value;
+  return intact ? `\`${value}\`` : `<code>${cell(value)}</code>`;
 }
 
 function summary(report: Report, escape: (s: string) => string): string {
@@ -46,8 +58,8 @@ function markdown(report: Report): string {
   if (report.findings.length > 0) {
     lines.push("| Severity | Rule | Target | Finding |", "| --- | --- | --- | --- |");
     for (const f of report.findings) {
-      const note = f.suppressed ? ` _(suppressed until ${f.suppressed.expires}: ${f.suppressed.reason})_` : "";
-      lines.push(`| ${label(f)} | ${code(f.rule)} | ${code(f.target)} | ${cell(f.message)}${cell(note)} |`);
+      const note = f.suppressed ? ` _(suppressed until ${cell(f.suppressed.expires)}: ${cell(f.suppressed.reason)})_` : "";
+      lines.push(`| ${label(f)} | ${code(f.rule)} | ${code(f.target)} | ${cell(f.message)}${note} |`);
     }
     lines.push("");
   }
@@ -78,9 +90,9 @@ function sarif(report: Report): string {
             ruleId: f.rule,
             ruleIndex: ruleIds.indexOf(f.rule),
             level: f.severity === "block" ? "error" : "warning",
-            message: { text: `${f.target}: ${f.message}` },
+            message: { text: clean(`${f.target}: ${f.message}`) },
             ...(f.file ? { locations: [{ physicalLocation: { artifactLocation: { uri: f.file.split("/").map(encodeURIComponent).join("/"), uriBaseId: "%SRCROOT%" } } }] } : {}),
-            ...(f.suppressed ? { suppressions: [{ kind: "external", justification: f.suppressed.reason }] } : {}),
+            ...(f.suppressed ? { suppressions: [{ kind: "external", justification: clean(f.suppressed.reason) }] } : {}),
           })),
         },
       ],

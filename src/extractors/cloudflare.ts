@@ -4,7 +4,7 @@ import ts from "typescript";
 import { dottedName, str, walk } from "../ast.js";
 import { cmp, ConfigError, isRecord as isTable, sortedUnique } from "../repo.js";
 import type { WorkerConfig } from "../types.js";
-import { addCorsRule, addEntry, HTTP_METHODS, isEquality, type Ctx } from "./shared.js";
+import { addCorsRule, addEntry, CODE, HTTP_METHODS, isEquality, type Ctx } from "./shared.js";
 
 type Table = Record<string, unknown>;
 
@@ -12,6 +12,12 @@ type Table = Record<string, unknown>;
 const WRANGLER = /(?:^|\/)wrangler(?:\.[^/]+)?\.(?:toml|jsonc|json)$/;
 const WORKER_ENTRY = /(?:^|\/)(?:src\/worker\.[cm]?[jt]s|worker\/[^/]+\.[cm]?[jt]s)$/;
 const NOT_AN_ENTRY = /\.(?:d|test|spec)\.[cm]?[jt]s$/;
+/**
+ * Tried in this order for a `main` written without its extension, then again as `index` files of a directory:
+ * the order esbuild, wrangler's bundler, resolves an implicit extension in. It tries no other, so `.mts`, `.cts`,
+ * `.mjs` and `.cjs` answer only when `main` spells them out.
+ */
+const MAIN_EXTENSIONS = [".tsx", ".ts", ".jsx", ".js"];
 const BINDING_TABLES: [path: string, type: string][] = [
   ["ai", "ai"],
   ["analytics_engine_datasets", "analytics-engine"],
@@ -74,6 +80,21 @@ function workerConfig(file: string, env: string, block: Table, top: Table): Work
     varKeys: isTable(block.vars) ? Object.keys(block.vars).sort(cmp) : [],
     bindings: bindings(block),
   };
+}
+
+/**
+ * The tracked source file a wrangler `main` names, relative to its config. Wrangler's bundler also takes a path
+ * without its extension, or a directory with an `index` file. `undefined` when no tracked code file answers: a path
+ * outside the repo, a build artefact that is not committed, or a file that is not code. Such a Worker keeps its
+ * config in the lock and has no entry. An absolute `main` is refused before it is joined, which would otherwise
+ * turn `/src/index.ts` into the repo's own `src/index.ts`.
+ */
+function resolveMain(ctx: Ctx, config: string, main: string): string | undefined {
+  if (posix.isAbsolute(main)) return undefined;
+  const path = posix.join(posix.dirname(config), main);
+  if (path === ".." || path.startsWith("../")) return undefined;
+  const candidates = [path, ...MAIN_EXTENSIONS.map((ext) => path + ext), ...MAIN_EXTENSIONS.map((ext) => posix.join(path, `index${ext}`))];
+  return candidates.find((file) => CODE.test(file) && ctx.repo.has(file));
 }
 
 const isModuleWorker = (sf: ts.SourceFile): boolean =>
@@ -183,8 +204,8 @@ export function extractCloudflare(ctx: Ctx): void {
       const envs = isTable(top.env) ? Object.entries(top.env).filter((e): e is [string, Table] => isTable(e[1])) : [];
       for (const [env, block] of [["default", top] as [string, Table], ...envs]) {
         ctx.workers.push(workerConfig(file, env, block, top));
-        const main = typeof block.main === "string" ? posix.join(posix.dirname(file), block.main) : undefined;
-        if (main && ctx.repo.has(main)) entryFiles.add(main);
+        const main = typeof block.main === "string" && block.main !== "" ? resolveMain(ctx, file, block.main) : undefined;
+        if (main !== undefined) entryFiles.add(main);
       }
     } else if (WORKER_ENTRY.test(file) && !NOT_AN_ENTRY.test(file) && isModuleWorker(ctx.sf(file))) {
       entryFiles.add(file);

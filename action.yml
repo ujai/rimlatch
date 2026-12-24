@@ -11,7 +11,8 @@ inputs:
   dir:
     description: >-
       Project directory to check. With url, probe looks here for rimlatch.policy.json unless policy is set.
-      With url, dir must be relative to the workspace and contain no `..`, newlines or symlinks.
+      A relative path inside the workspace in both modes; absolute paths, `..`, newlines and symlinks (the
+      directory or one above it) are refused.
     default: .
   build:
     description: Public build output directory to scan for sourcemaps and private env keys (relative to dir). Refused with url.
@@ -76,7 +77,15 @@ runs:
         refuse() { echo "::error::$1" >&2; exit 2; }
 
         # Read up to a NUL: $(...) strips trailing newlines, and the path left over can name another directory.
-        IFS= read -r -d "" workspace < <(realpath -ze -- "$GITHUB_WORKSPACE") || refuse "GITHUB_WORKSPACE: not an existing directory"
+        # Resolved by node, which the step needs anyway: `realpath -ze` is GNU, and macOS runners have the BSD one.
+        IFS= read -r -d "" workspace < <(node -e '
+          const fs = require("node:fs");
+          const path = process.env.GITHUB_WORKSPACE;
+          if (!path) process.exit(1);
+          const real = fs.realpathSync(path);
+          if (!fs.statSync(real).isDirectory()) process.exit(1);
+          process.stdout.write(real + "\0");
+        ' 2>/dev/null) || refuse "GITHUB_WORKSPACE: not an existing directory"
         # The CLI resolves dir and policy against the working directory, so the paths are checked in that same one.
         cd -- "$workspace"
 
@@ -95,7 +104,8 @@ runs:
           esac
           inside=$workspace
           IFS=/ read -r -a parts <<< "$2"
-          for part in "${parts[@]}"; do
+          # An empty value leaves no parts, and bash before 4.4 (macOS ships 3.2) calls an empty array unbound.
+          for part in ${parts[@]+"${parts[@]}"}; do
             case "$part" in
               "" | .) continue ;;
             esac
@@ -126,6 +136,7 @@ runs:
           if [ -n "$RL_TIMEOUT" ]; then refuse "timeout: only probe takes it; set url as well"; fi
           if [ -n "$RL_MAX_BYTES" ]; then refuse "max-bytes: only probe takes it; set url as well"; fi
           if [ "$RL_ALLOW_LOOPBACK" = true ]; then refuse "allow-loopback: only probe takes it; set url as well"; fi
+          inside_workspace dir "$RL_DIR"
           args=(check --dir="$RL_DIR")
           if [ -n "$RL_BASE" ]; then args+=(--base="$RL_BASE"); fi
           if [ -n "$RL_BUILD" ]; then args+=(--build="$RL_BUILD"); fi
@@ -160,8 +171,15 @@ runs:
         node "$cli" "${args[@]}" > "$report" || status=$?
         # Exit 2 is no report at all: the file already there and the job summary are left as they were.
         if [ "$status" -le 1 ]; then
-          cat -- "$report"
-          cat -- "$report" >> "$GITHUB_STEP_SUMMARY"
-          mv -fT -- "$report" "$target"
+          # Opened before the rename, so the log and the summary get the bytes the CLI wrote whatever the path names next.
+          exec 3< "$report" 4< "$report"
+          # fs.renameSync replaces a regular file or a symlink and fails on a directory, as GNU `mv -T` does; BSD mv has no -T.
+          node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' -- "$report" "$target" 2> /dev/null || {
+            echo "rimlatch: markdown-output: cannot replace the report file"
+            exit 2
+          }
+          report=""
+          cat <&3
+          cat <&4 >> "$GITHUB_STEP_SUMMARY"
         fi
         exit "$status"

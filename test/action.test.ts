@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -84,7 +84,7 @@ interface Run {
 
 /**
  * Runs the step the way the runner does (`bash -e -o pipefail`) in `workspace`, with `inputs` over the input defaults.
- * `extra` is for variables that are not inputs.
+ * `extra` is for variables that are not inputs; it can name a `GITHUB_WORKSPACE` other than the directory the step starts in.
  */
 function action(t: TestContext, workspace: string, inputs: Inputs = {}, extra: Env = {}): Promise<Run> {
   const summary = join(tempDir(t), "summary.md");
@@ -102,10 +102,10 @@ function action(t: TestContext, workspace: string, inputs: Inputs = {}, extra: E
           ...process.env,
           // `node` in the script is the node running this test.
           PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`,
+          GITHUB_WORKSPACE: workspace,
           ...extra,
           ...env,
           GITHUB_ACTION_PATH: ROOT,
-          GITHUB_WORKSPACE: workspace,
           GITHUB_STEP_SUMMARY: summary,
         },
       },
@@ -387,6 +387,80 @@ test("ACTION: a workspace whose name ends in a newline is not mistaken for the d
   assertRefused(inner, "markdown-output: must not contain a newline", "newline directory");
   assert.deepEqual(readdirSync(join(workspace, "reports\n")), ["keep"]);
   assert.deepEqual(readdirSync(sibling), []);
+});
+
+test("ACTION: the workspace and the report need neither GNU realpath nor GNU mv, and a workspace that is no directory is refused", async (t) => {
+  // What a macOS runner has: tools of these names that do not know `-z`, `-e` or `-T`.
+  const bin = tempDir(t);
+  for (const tool of ["realpath", "mv"]) {
+    writeFileSync(join(bin, tool), `#!/bin/sh\necho "${tool}: illegal option" >&2\nexit 64\n`);
+    chmodSync(join(bin, tool), 0o755);
+  }
+  const PATH = [bin, dirname(process.execPath), process.env.PATH ?? ""].join(delimiter);
+
+  const { url, seen } = await serve(t, site({ "/": {} }));
+  const root = tempDir(t);
+  // Reached through a symlink and ending in a newline: resolved to the real directory, the newline kept.
+  const real = join(root, "real\n");
+  write(real, { "report.md": "stale\n", "reports/keep": "" });
+  symlinkSync(real, join(root, "link"));
+  const probed = { url, "allow-loopback": "true" };
+
+  const replaced = await action(t, join(root, "link"), { ...probed, "markdown-output": "report.md" }, { PATH });
+  assert.equal(replaced.status, 0, replaced.raw + replaced.stderr);
+  assert.match(replaced.stdout, /^## ✅ rimlatch: pass\n/);
+  assert.equal(readFileSync(join(real, "report.md"), "utf8"), replaced.stdout);
+  assert.equal(replaced.summary, replaced.stdout);
+  const created = await action(t, join(root, "link"), { ...probed, "markdown-output": "reports/new.md" }, { PATH });
+  assert.equal(created.status, 0, created.raw + created.stderr);
+  assert.equal(readFileSync(join(real, "reports/new.md"), "utf8"), created.stdout);
+  assert.deepEqual(readdirSync(join(real, "reports")).sort(), ["keep", "new.md"], "the temporary report is renamed, not left behind");
+  assert.deepEqual(readdirSync(root).sort(), ["link", "real\n"], "nothing is written beside the workspace");
+
+  const before = seen.length;
+  writeFileSync(join(root, "file"), "");
+  for (const workspace of [join(root, "file"), join(root, "missing"), join(root, "real"), ""]) {
+    const out = await action(t, root, probed, { PATH, GITHUB_WORKSPACE: workspace });
+    assertRefused(out, "GITHUB_WORKSPACE: not an existing directory", JSON.stringify(workspace));
+  }
+  assert.equal(seen.length, before);
+});
+
+test("ACTION check: dir is held inside the workspace before the CLI runs, as it is for probe", async (t) => {
+  const project = {
+    "next.config.mjs": "export default {};\n",
+    "rimlatch.policy.json": POLICY,
+    "app/api/export/route.ts": "export async function GET() {\n  return Response.json([]);\n}\n",
+  };
+  const root = tempDir(t);
+  const workspace = join(root, "workspace");
+  const outside = join(root, "outside");
+  write(outside, project);
+  write(workspace, Object.fromEntries(Object.entries(project).map(([file, content]) => [`apps/web/${file}`, content])));
+  symlinkSync(outside, join(workspace, "linked"));
+  symlinkSync("apps", join(workspace, "alias"));
+
+  // Each of these reached `check --dir`, which read the project outside the workspace and reported on it.
+  for (const [dir, message] of [
+    [outside, "must be relative to the workspace"],
+    [join(workspace, "apps/web"), "must be relative to the workspace"],
+    ["../outside", "must not contain .."],
+    ["apps/web/../../../outside", "must not contain .."],
+    ["apps/web\n", "must not contain a newline"],
+    ["linked", "refusing to follow a symlink"],
+    ["alias/web", "refusing to follow a symlink"],
+  ]) {
+    assertRefused(await action(t, workspace, { dir }), `dir: ${message}`, JSON.stringify(dir));
+    assertRefused(await action(t, workspace, { dir, "markdown-output": "report.md" }), `dir: ${message}`, JSON.stringify(dir));
+  }
+  assert.deepEqual(readdirSync(workspace).sort(), ["alias", "apps", "linked"]);
+
+  // Inside the workspace the check runs: no lock has been committed there, which is its one finding.
+  for (const dir of ["apps/web", "./apps//web/"]) {
+    const out = await action(t, workspace, { dir });
+    assert.equal(out.status, 1, JSON.stringify(dir) + out.raw + out.stderr);
+    assert.match(out.stdout, /^rimlatch: BLOCK - 1 blocking, 0 for review, 0 suppressed \(no --base: ratchet skipped\)\nBLOCK      SURF001 /, dir);
+  }
 });
 
 test("ACTION: workflow commands are stopped around everything the CLI prints, and resumed on exit 0, 1 and 2", async (t) => {
