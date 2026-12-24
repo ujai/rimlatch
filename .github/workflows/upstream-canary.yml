@@ -1,0 +1,41 @@
+name: Upstream canary
+
+# Monthly: does rimlatch still extract a known surface, and have TypeScript, Next.js, Astro or wrangler moved away
+# from what its extractors read? See MAINTENANCE.md. A failed run is the notification (GitHub mails the
+# maintainers), so the job needs no write permission.
+on:
+  schedule:
+    - cron: "0 4 1 * *" # 04:00 UTC on the 1st
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts && npm run build
+      # The newest upstream releases are installed, without their install scripts, into a temporary directory
+      # outside the checkout, and their compilers are run there. The job holds no secret and a read-only token,
+      # and the script takes no input from the event.
+      - run: node scripts/upstream-canary.mjs
+      - name: Dependencies stay frozen
+        if: always()
+        run: |
+          set -euo pipefail
+          changed="$(git status --porcelain)"
+          if [ -n "$changed" ]; then
+            echo "::error::The canary changed the checkout."
+            printf '%s\n' "$changed"
+            exit 1
+          fi

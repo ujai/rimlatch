@@ -6,6 +6,7 @@ Attack-surface lockfile and security regression gate for TypeScript & Cloudflare
 
 - `npm run typecheck` — `tsc --noEmit` over `src/` and `test/`.
 - `npm test` — builds to `dist/`, then runs `node --test dist/test/*.test.js`.
+- `node scripts/upstream-canary.mjs --fixtures-only` — after a build: fixture recall of all four adapters, offline. Without the flag it also runs the upstream drift checks, which install into a temporary directory and need the network.
 
 ## Invariants
 
@@ -27,10 +28,12 @@ Attack-surface lockfile and security regression gate for TypeScript & Cloudflare
 - `test/regressions.test.ts` — the R1–R5 acceptance suite. Each case must exit `1` on the bad diff and `0` on the fix, in a real temporary git repository.
 - `test/probe.test.ts` — the `probe` suite. Loopback `node:http` servers only (`--allow-loopback`); a test must never reach an external host.
 - `test/action.test.ts` — runs the `run:` script of `action.yml` itself under `bash`, in `check` and `probe` mode. Loopback only, as above. Inputs reach that script through `env: RL_*`, never `${{ }}` inside `run:`.
+- `scripts/upstream-canary.mjs` — the monthly upstream canary (`.github/workflows/upstream-canary.yml`): one fixture app per adapter and the lock records each must yield, then drift checks against the newest `typescript`, `next`, `astro` and `wrangler`. Plain Node, outside `tsconfig.json` and the package. Every install and copy goes to a temporary directory outside the repo; `package.json` and `package-lock.json` are never written.
+- `MAINTENANCE.md` — the scope gate for a new rule, the automated maintenance, the quarterly review and the release contract.
 
 ## Changing behaviour
 
-- A new rule or extractor signal ships with a regression case proving both the block and the pass.
+- A new rule or extractor signal passes the scope gate in `MAINTENANCE.md`, and ships with a regression case proving both the block and the pass.
 - A rule that compares head with base belongs in `RATCHET_RULES` so its suppressions are not reported as unmatched when the ratchet is skipped.
 - A rule only `probe` can fire is named `PROBE*`: `check` leaves its suppressions to `probe`, and `probe` leaves every other rule's to `check`.
 - A new address range or request path in `probe` ships with a test that the guard refuses it before any request is made.
