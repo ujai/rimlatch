@@ -13,7 +13,7 @@
   },
   "type": "module",
   "bin": {
-    "rimlatch": "./dist/src/cli.js"
+    "rimlatch": "dist/src/cli.js"
   },
   "exports": {
     ".": "./dist/src/index.js"
