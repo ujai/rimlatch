@@ -17,7 +17,7 @@ export const RULES: Record<string, { severity: Severity; title: string }> = {
   POL001: { severity: "review", title: "Policy weakened" },
   POL002: { severity: "block", title: "Invalid suppression" },
   PROBE001: { severity: "block", title: "Content-Security-Policy missing or unsafe" },
-  PROBE002: { severity: "block", title: "Strict-Transport-Security missing or too short" },
+  PROBE002: { severity: "block", title: "HTTPS downgrade or missing or weak Strict-Transport-Security" },
   PROBE003: { severity: "block", title: "No clickjacking protection" },
   PROBE004: { severity: "review", title: "X-Content-Type-Options is not nosniff" },
   PROBE005: { severity: "review", title: "Referrer-Policy missing or unsafe" },
@@ -232,6 +232,9 @@ export function evaluate(input: RuleInput): Finding[] {
     const label = (s: Suppression): string => `${s.rule} ${s.target}`;
     weakened("added publicRoutes", added(policy.publicRoutes, basePolicy.publicRoutes));
     weakened("added suppressions", added(policy.suppressions.map(label), basePolicy.suppressions.map(label)));
+    weakened("added guardSymbols", added(policy.guardSymbols, basePolicy.guardSymbols));
+    weakened("added abuseControlSymbols", added(policy.abuseControlSymbols, basePolicy.abuseControlSymbols));
+    weakened("added tenantOwnerColumns", added(policy.tenantOwnerColumns, basePolicy.tenantOwnerColumns));
     weakened("removed guardSymbols", added(basePolicy.guardSymbols, policy.guardSymbols));
     weakened("removed abuseControlSymbols", added(basePolicy.abuseControlSymbols, policy.abuseControlSymbols));
     weakened("removed tenantTables", added(basePolicy.tenantTables, policy.tenantTables));

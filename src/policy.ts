@@ -48,7 +48,12 @@ function policyRecord(text: string, source: string): Record<string, unknown> {
   return raw;
 }
 
-function resolvePolicy(policy: Record<string, unknown>, source: string): ResolvedPolicy {
+function resolvePolicy(policy: Record<string, unknown>, source: string, { strict = true }: { strict?: boolean } = {}): ResolvedPolicy {
+  if (strict) {
+    for (const key of Object.keys(policy)) {
+      if (key !== "probe" && !Object.hasOwn(STARTER_POLICY, key)) throw new ConfigError(`${source}: unknown policy key "${key}"`);
+    }
+  }
   const strings = (key: keyof ResolvedPolicy, fallback: string[] = []): string[] => {
     const value = policy[key];
     if (value === undefined) return fallback;
@@ -85,8 +90,8 @@ function resolvePolicy(policy: Record<string, unknown>, source: string): Resolve
   };
 }
 
-export function parsePolicy(text: string, source = POLICY_FILE): ResolvedPolicy {
-  return resolvePolicy(policyRecord(text, source), source);
+export function parsePolicy(text: string, source = POLICY_FILE, options?: { strict?: boolean }): ResolvedPolicy {
+  return resolvePolicy(policyRecord(text, source), source, options);
 }
 
 /** The `probe` section, strictly: a misspelt key must not silently restore a default. */
@@ -143,11 +148,11 @@ export function globMatch(pattern: string, text: string): boolean {
 
 export const matchesAny = (patterns: readonly string[], key: string): boolean => patterns.some((p) => globMatch(p, key));
 
-const SECRET_SHAPE = /SECRET|TOKEN|PASSWORD|PRIVATE|API_KEY|KEY|DATABASE_URL/;
-const PUBLIC_SHAPE = /SITE_?KEY|PUBLIC|PUBLISHABLE|INDEXNOW_KEY/;
+const SECRET_SHAPE = /SECRET|TOKEN|PASSWORD|PRIVATE|KEY|DATABASE_URL/i;
+const PUBLIC_SHAPE = /(?:(?:^|_)(?:SITE_?KEY|PUBLISHABLE(?:_KEY)?|INDEXNOW_KEY)|(?<=.)_PUBLIC_(?:KEY|TOKEN|ID))$/i;
 
-/** Name looks like a credential. The framework's own public prefix is ignored: it is what makes the leak. */
+/** A public suffix does not excuse a credential elsewhere in the name. */
 export function isSecretShaped(key: string): boolean {
-  const name = key.replace(/^(?:NEXT_)?PUBLIC_/, "");
-  return !PUBLIC_SHAPE.test(name) && SECRET_SHAPE.test(name);
+  const name = key.replace(/^(?:NEXT_)?PUBLIC_/i, "");
+  return SECRET_SHAPE.test(name.replace(PUBLIC_SHAPE, ""));
 }

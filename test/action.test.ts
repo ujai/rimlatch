@@ -397,7 +397,7 @@ test("ACTION: workflow commands are stopped around everything the CLI prints, an
     [0, { url: hardened.url, "allow-loopback": "true" }],
     [1, { url: bare.url, "allow-loopback": "true" }],
     [2, { url: hardened.url }],
-    // A line of its own that begins a workflow command, and no URL: the CLI quotes it back in its error.
+    // A malformed URL must not reach the runner, even inside the stopped region.
     [2, { url: "not a url\n::error title=pwned::owned" }],
     [2, { url: "not a url\n::add-mask::e" }],
   ];
@@ -417,13 +417,14 @@ test("ACTION: workflow commands are stopped around everything the CLI prints, an
   }
 
   const injected = await action(t, tempDir(t), { url: "not a url\n::error title=pwned::owned" });
-  assert.equal(injected.stdout.slice(0, injected.stdout.indexOf("\n\n")), "rimlatch: not a url\n::error title=pwned::owned: not a valid URL");
+  assertCliError(injected, "not a valid URL", "malformed URL");
+  assert.doesNotMatch(injected.raw, /pwned/);
 });
 
 test("ACTION probe: no input can be read as another option", async (t) => {
   // As the URL: taken as the one positional and rejected as a URL. Parsed as a flag, each would leave probe without one.
   for (const flag of ["--allow-loopback", "--allow-private", "--format=json", "-h"]) {
-    assertCliError(await action(t, tempDir(t), { url: flag }), `${flag}: not a valid URL`, flag);
+    assertCliError(await action(t, tempDir(t), { url: flag }), "not a valid URL", flag);
   }
 
   // Beside a real loopback URL: had any of these opened loopback, the server would have been requested.

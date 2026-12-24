@@ -1,5 +1,5 @@
 import ts from "typescript";
-import { dottedName, localDecls, propName, str, symbolCalls, walk } from "../ast.js";
+import { dottedName, localDecls, propName, str, symbolCalls, unwrap, walk } from "../ast.js";
 import type { Repo } from "../repo.js";
 import type { Adapter, Guard, HeaderRule, ProxyMatcher, ResolvedPolicy, ScriptOrigin, SurfaceEntry, WorkerConfig } from "../types.js";
 
@@ -53,7 +53,7 @@ export function addEntry(
 
 const ALLOW_ORIGIN = "access-control-allow-origin";
 const ALLOW_CREDENTIALS = "access-control-allow-credentials";
-const ORIGIN_CHECKS = new Set(["includes", "has", "test", "startsWith", "endsWith", "indexOf"]);
+const ORIGIN_CHECKS = new Set(["includes", "has", "test", "indexOf"]);
 const EQUALITY = new Set([
   ts.SyntaxKind.EqualsEqualsEqualsToken,
   ts.SyntaxKind.ExclamationEqualsEqualsToken,
@@ -69,7 +69,13 @@ function headerValues(sf: ts.SourceFile, header: string): ts.Expression[] {
   const values: ts.Expression[] = [];
   walk(sf, (node) => {
     if (ts.isPropertyAssignment(node) && propName(node.name)?.toLowerCase() === header) values.push(node.initializer);
-    else if (ts.isCallExpression(node) && node.arguments.length >= 2 && str(node.arguments[0])?.toLowerCase() === header) {
+    else if (ts.isNewExpression(node) && dottedName(node.expression) === "Headers") {
+      const init = node.arguments?.[0];
+      if (!init || !ts.isArrayLiteralExpression(init)) return;
+      for (const pair of init.elements) {
+        if (ts.isArrayLiteralExpression(pair) && pair.elements.length === 2 && str(pair.elements[0])?.toLowerCase() === header) values.push(pair.elements[1]);
+      }
+    } else if (ts.isCallExpression(node) && node.arguments.length >= 2 && str(node.arguments[0])?.toLowerCase() === header) {
       values.push(node.arguments[1]);
     }
   });
@@ -129,13 +135,26 @@ export function corsSignal(sf: ts.SourceFile, abuseControlSymbols: readonly stri
     else bindings.set(name.text, [...(bindings.get(name.text) ?? []), value]);
   });
   const echoes = (node: ts.Node): boolean => readsOriginHeader(node) || mentions(node, originVars);
+  const isKnownString = (value: ts.Node): boolean => {
+    const node = unwrap(value);
+    return str(node) !== undefined || ts.isTemplateExpression(node);
+  };
   /** The Origin-checking call `n` makes (`includes`, `has`, ..., or an Origin abuse control), by method name. */
   const originCheckCall = (n: ts.Node): string | undefined => {
     if (!ts.isCallExpression(n)) return undefined;
     const name = dottedName(n.expression) ?? "";
     const method = name.slice(name.lastIndexOf(".") + 1);
     const originControl = /origin/i.test(method) && abuseControlSymbols.some((s) => name === s || name.endsWith(`.${s}`));
-    return originControl || (ORIGIN_CHECKS.has(method) && n.arguments.some((a) => mentions(a, originVars))) ? method : undefined;
+    if (originControl) return method;
+    if (!ORIGIN_CHECKS.has(method) || !ts.isPropertyAccessExpression(n.expression)) return undefined;
+    const arg = n.arguments[0] && unwrap(n.arguments[0]);
+    if (!arg || !ts.isIdentifier(arg) || !originVars.has(arg.text)) return undefined;
+    if (method === "includes" || method === "indexOf") {
+      const receiver = unwrap(n.expression.expression);
+      if (isKnownString(receiver)) return undefined;
+      if (ts.isIdentifier(receiver) && (originVars.has(receiver.text) || bindings.get(receiver.text)?.some(isKnownString))) return undefined;
+    }
+    return method;
   };
   const comparesOrigin = (n: ts.BinaryExpression): boolean => {
     const other = ts.isIdentifier(n.left) && originVars.has(n.left.text) ? n.right : ts.isIdentifier(n.right) && originVars.has(n.right.text) ? n.left : undefined;
@@ -178,7 +197,7 @@ export function corsSignal(sf: ts.SourceFile, abuseControlSymbols: readonly stri
     return false;
   };
 
-  const credentialed = headerValues(sf, ALLOW_CREDENTIALS).some((v) => str(v) === "true" || v.kind === ts.SyntaxKind.TrueKeyword);
+  const credentialed = headerValues(sf, ALLOW_CREDENTIALS).some((v) => str(v) !== "false" && v.kind !== ts.SyntaxKind.FalseKeyword);
   let worst: string | undefined;
   let literal: string | undefined;
   for (const value of values) {

@@ -7,7 +7,7 @@ import { VERSION } from "./format.js";
 import { DEFAULT_PROBE_POLICY, matchesAny, parseProbePolicy, POLICY_FILE, type ProbePolicyFile } from "./policy.js";
 import { ConfigError, readRegularFile } from "./repo.js";
 import { applySuppressions, findingOrder, isProbeRule, reportStatus, RULES } from "./rules.js";
-import { assertProbeTarget, systemLookup, type TargetOptions } from "./ssrf.js";
+import { assertProbeTarget, classifyAddress, systemLookup, type TargetOptions } from "./ssrf.js";
 import type { Finding, Report, ResolvedProbePolicy } from "./types.js";
 
 export interface ProbeOptions extends TargetOptions {
@@ -65,9 +65,10 @@ const finding = (rule: string, target: string, message: string): Finding => ({ r
 const display = (url: URL): string => `${url.origin}${url.pathname}`;
 
 /** A `timeout` or `maxBytes` value: a positive safe integer, at most `max`. Anything else is a `ConfigError`. */
-export function assertLimit(value: number, name: string, max = Number.MAX_SAFE_INTEGER): number {
+export function assertLimit(value: number, name: string, max = 16 * 1024 * 1024): number {
   if (Number.isSafeInteger(value) && value >= 1 && value <= max) return value;
-  throw new ConfigError(`${name} must be a positive integer${max === Number.MAX_SAFE_INTEGER ? "" : ` no greater than ${max}`}`);
+  const showLimit = max === MAX_TIMEOUT || (Number.isSafeInteger(value) && value > max);
+  throw new ConfigError(`${name} must be a positive integer${showLimit ? ` no greater than ${max}` : ""}`);
 }
 
 type Csp = Map<string, string[]>;
@@ -111,6 +112,9 @@ export function inspectHeaders(url: URL, headers: Headers, policy: ResolvedProbe
   if (csp.length === 0) {
     if (policy.requireCsp) add("PROBE001", "no Content-Security-Policy header");
   } else {
+    if (policy.requireCsp && !csp.some((p) => p.has("script-src") || p.has("script-src-elem") || p.has("default-src"))) {
+      add("PROBE001", "Content-Security-Policy does not restrict scripts");
+    }
     // Every policy is enforced, so a source is allowed only when no policy that restricts scripts leaves it out.
     const allows = (source: string, ...fallbacks: string[]): boolean => {
       const lists = csp.map((p) => fallbacks.map((name) => p.get(name)).find((sources) => sources !== undefined));
@@ -297,7 +301,7 @@ export async function probe(options: ProbeOptions): Promise<Report> {
   const { policy, file } = loadProbePolicy(options);
   const rules = policy.probe;
   const transport = options.fetch === undefined ? pinnedGet : fetchGet.bind(null, options.fetch);
-  if (!URL.canParse(options.url)) throw new ConfigError(`${options.url}: not a valid URL`);
+  if (!URL.canParse(options.url)) throw new ConfigError("not a valid URL");
   const start = new URL(options.url);
 
   // A host is resolved once and every request to it reuses that answer. Only addresses are remembered: the
@@ -323,6 +327,10 @@ export async function probe(options: ProbeOptions): Promise<Report> {
     const signal = AbortSignal.any([deadline.signal, siblings.signal]);
     try {
       const addresses = await assertProbeTarget(url, target, signal);
+      if ((target.allowLoopback || target.allowPrivate) && addresses.some(({ address }) => classifyAddress(address) === "public")) {
+        target.allowLoopback = false;
+        target.allowPrivate = false;
+      }
       const headers = { accept: "*/*", "accept-encoding": "identity", "user-agent": `rimlatch/${VERSION}`, ...extraHeaders };
       return { url, ...(await transport({ url, addresses, headers, signal, maxBytes, wantBody })) };
     } catch (err) {
@@ -347,7 +355,11 @@ export async function probe(options: ProbeOptions): Promise<Report> {
     }
     if (hop === MAX_REDIRECTS) throw new ConfigError(`${display(start)}: more than ${MAX_REDIRECTS} redirects`);
     if (!URL.canParse(location, url.href)) throw new ConfigError(`${display(url)}: redirects to an invalid URL`);
-    url = new URL(location, url);
+    const next = new URL(location, url);
+    if (start.protocol === "https:" && url.protocol === "https:" && next.protocol === "http:") {
+      findings.push(finding("PROBE002", display(url), "HTTPS downgraded to HTTP"));
+    }
+    url = next;
   }
   const origin = landing.url.origin;
   findings.push(...inspectHeaders(landing.url, landing.headers, rules));

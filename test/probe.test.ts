@@ -305,6 +305,74 @@ test("SSRF: address classes cover loopback, private and reserved ranges in both 
   for (const [kind, addresses] of Object.entries(classes)) for (const address of addresses) assert.equal(classifyAddress(address), kind, address);
 });
 
+test("SSRF: special-purpose networks and embedded addresses are refused before transport", async (t) => {
+  const dir = tempDir(t);
+  const transport = countingFetch();
+  const reserved = ["192.0.0.1", "192.0.2.1", "198.51.100.1", "203.0.113.1", "192.88.99.1",
+    "64:ff9b:1::1", "100::1", "2001::1", "2001:db8::1", "2001:2::1", "2001:20::1", "2001:2f::1",
+    "3fff::1", "3fff:fff::1", "5f00::1", "2001:10::1", "2001:1f::1",
+    "4000::1", "2002:c000:0201::", "::ffff:0:198.51.100.1", "64:ff9b::203.0.113.1"];
+  const url = (ip: string): string => `http://${ip.includes(":") ? `[${ip}]` : ip}/`;
+  for (const ip of reserved) {
+    assert.equal(classifyAddress(ip), "reserved", ip);
+    await assert.rejects(probe({ dir, url: url(ip), allowPrivate: true, fetch: transport.fetch }), /reserved address/);
+  }
+  for (const [ip, kind] of [["2002:7f00:1::", "loopback"], ["2002:a00:1::", "private"], ["::ffff:0:127.0.0.1", "loopback"], ["fec0::1", "private"]]) {
+    assert.equal(classifyAddress(ip), kind);
+    await assert.rejects(probe({ dir, url: url(ip), fetch: transport.fetch }), ConfigError);
+  }
+  assert.equal(transport.calls(), 0);
+  for (const ip of ["192.0.64.1", "192.0.127.255", "2002:0808:0808::", "2001:30::1", "2001:2:1::1", "2606:4700::1", "3fff:1000::1"]) {
+    assert.equal(classifyAddress(ip), "public");
+    assert.equal((await probe({ dir, url: url(ip), fetch: transport.fetch })).status, "pass");
+  }
+});
+
+test("PROBE001: at least one enforced policy must restrict scripts", () => {
+  for (const value of ["frame-ancestors 'none'", "object-src 'none'", "object-src 'none', frame-ancestors 'none'"]) {
+    const check = (csp: string) => inspectHeaders(new URL("http://app.test"), new Headers({ "content-security-policy": csp })).filter((f) => f.rule === "PROBE001");
+    assert.equal(check(value)[0]?.severity, "block");
+    for (const directive of ["script-src", "script-src-elem", "default-src"]) assert.deepEqual(check(`${value}, ${directive} 'self'`), []);
+  }
+});
+
+test("PROBE001: optional CSP permits framing alone but still rejects unsafe script sources", () => {
+  const policy = { ...DEFAULT_PROBE_POLICY, requireCsp: false };
+  const findings = (csp: string) => inspectHeaders(new URL("http://app.test"), new Headers({ "content-security-policy": csp }), policy)
+    .filter((f) => f.rule === "PROBE001");
+  assert.deepEqual(findings("frame-ancestors 'none'"), []);
+  assert.equal(findings("script-src *")[0]?.severity, "block");
+});
+
+test("Redirects cannot use local opt-ins from public hosts or hide an HTTPS downgrade", async (t) => {
+  const dir = tempDir(t, { schemaVersion: 1, probe: { checkSensitivePaths: false, checkCors: false } });
+  const url = "https://192.0.64.1/";
+  const redirect = (...locations: string[]): typeof fetch => async () => {
+    const location = locations.shift();
+    return location ? Response.redirect(location, 302) : new Response(null, { headers: { ...HARDENED, "strict-transport-security": "max-age=31536000" } });
+  };
+  for (const location of ["http://127.0.0.1/", "http://10.0.0.1/"]) {
+    let calls = 0;
+    await assert.rejects(probe({ dir, url, allowPrivate: true, allowLoopback: true, fetch: async () => {
+      calls++;
+      return Response.redirect(location, 302);
+    } }), /refusing to probe/);
+    assert.equal(calls, 1);
+    calls = 0;
+    await assert.rejects(probe({ dir, url: "http://127.0.0.1/start", allowPrivate: true, allowLoopback: true, fetch: async () => {
+      calls++;
+      return Response.redirect(calls === 1 ? url : location, 302);
+    } }), /refusing to probe/);
+    assert.equal(calls, 2);
+  }
+  for (const chain of [["http://192.0.64.1/"], ["/a", "http://192.0.64.1/", "/b"]]) {
+    const report = await probe({ dir, url, fetch: redirect(...chain.map((path) => new URL(path, url).href)) });
+    assert.equal(report.status, "block");
+    assert.deepEqual(report.findings.map((f) => [f.rule, f.message]), [["PROBE002", "HTTPS downgraded to HTTP"]]);
+  }
+  assert.equal((await probe({ dir, url, fetch: redirect(`${url}secure`) })).status, "pass");
+});
+
 test("SSRF: loopback, private and reserved targets are refused before any request", async (t) => {
   const dir = tempDir(t);
   // Each refusal is proven twice over: the guard's own message, and a transport that was never called.
@@ -345,7 +413,8 @@ test("SSRF: loopback, private and reserved targets are refused before any reques
     ["file:///etc/passwd", /^file:\/\/: only http: and https: URLs can be probed$/],
     ["http://user:secret@93.184.216.34/", /^93\.184\.216\.34: refusing a URL with embedded credentials$/],
     ["http://user@93.184.216.34/", /^93\.184\.216\.34: refusing a URL with embedded credentials$/],
-    ["not a url", /^not a url: not a valid URL$/],
+    ["not a url", /^not a valid URL$/],
+    ["https://user:secret@[bad?token=private", /^not a valid URL$/],
   ];
   for (const [url, message] of refusals) await refused(url, message);
   // --allow-loopback opens loopback only; no flag opens metadata, CGNAT or the unspecified address.
@@ -512,7 +581,8 @@ test("PROBE: timeout and maxBytes are validated by probe() itself, and by the CL
   for (const timeout of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648, "8000" as unknown as number]) await invalid({ timeout }, "timeout must be a positive integer no greater than 2147483647");
   for (const maxBytes of [0, -4096, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) await invalid({ maxBytes }, "maxBytes must be a positive integer");
   const largest = countingFetch();
-  assert.equal((await probe({ url: "http://93.184.216.34/", dir, fetch: largest.fetch, timeout: 2_147_483_647, maxBytes: Number.MAX_SAFE_INTEGER })).status, "pass");
+  await invalid({ maxBytes: 16_777_217 }, "maxBytes must be a positive integer no greater than 16777216");
+  assert.equal((await probe({ url: "http://93.184.216.34/", dir, fetch: largest.fetch, timeout: 2_147_483_647, maxBytes: 16_777_216 })).status, "pass");
 
   const cli = async (...args: string[]): Promise<string> => {
     const out = await rimlatchAsync(dir, "probe", "http://127.0.0.1/", ...args);
@@ -524,7 +594,8 @@ test("PROBE: timeout and maxBytes are validated by probe() itself, and by the CL
   }
   for (const value of ["0", "-1", "lots", "1.5", "9007199254740992"]) assert.equal(await cli(`--max-bytes=${value}`), "rimlatch: --max-bytes must be a positive integer", value);
   // The largest values pass validation, so the run gets as far as the address guard.
-  assert.match(await cli("--timeout", "2147483647", "--max-bytes", "9007199254740991"), /^rimlatch: 127\.0\.0\.1: refusing to probe/);
+  assert.match(await cli("--max-bytes", "9007199254740991"), /no greater than 16777216/);
+  assert.match(await cli("--timeout", "2147483647", "--max-bytes", "16777216"), /^rimlatch: 127\.0\.0\.1: refusing to probe/);
 });
 
 test("PROBE: the byte cap bounds every body and the timeout bounds every request", async (t) => {

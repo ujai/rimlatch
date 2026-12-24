@@ -1,5 +1,5 @@
 import ts from "typescript";
-import { dottedName, exportsOf, propName, STAR_EXPORT, str, walk } from "../ast.js";
+import { dottedName, exportsOf, propName, STAR_EXPORT, str, unwrap, walk } from "../ast.js";
 import { addCorsRule, addEntry, HTTP_METHODS, projectRoots, type Ctx } from "./shared.js";
 
 const CONFIG = /^astro\.config\.[cm]?[jt]s$/;
@@ -7,16 +7,21 @@ const ENDPOINT = /^src\/pages\/(.+)\.[cm]?[jt]s$/;
 const ACTIONS = /^src\/actions\/.+\.[cm]?[jt]s$/;
 const VERBS = [...HTTP_METHODS, "ALL"];
 
-/** `output` from astro.config; Astro prerenders everything unless it says `server`. */
-function configOutput(ctx: Ctx, root: string): string {
-  let output = "static";
+/** Assume server rendering when the config could override Astro's static default. */
+function configOutput(ctx: Ctx, root: string): "static" | "server" {
   for (const file of ctx.repo.files) {
     if (!file.startsWith(root) || !CONFIG.test(file.slice(root.length))) continue;
-    walk(ctx.sf(file), (node) => {
-      if (ts.isPropertyAssignment(node) && propName(node.name) === "output") output = str(node.initializer) ?? output;
-    });
+    const exported = exportsOf(ctx.sf(file)).get("default");
+    if (!exported) return "server";
+    let config = unwrap(exported);
+    if (ts.isCallExpression(config) && dottedName(config.expression) === "defineConfig" && config.arguments.length) config = unwrap(config.arguments[0]);
+    if (!ts.isObjectLiteralExpression(config)) return "server";
+    for (const property of config.properties) {
+      if (ts.isSpreadAssignment(property) || ts.isComputedPropertyName(property.name)) return "server";
+      if (propName(property.name) === "output" && (!ts.isPropertyAssignment(property) || str(unwrap(property.initializer)) !== "static")) return "server";
+    }
   }
-  return output;
+  return "static";
 }
 
 /** `server.checkout.create` -> `checkout.create`: the property path leading to a `defineAction()` call. */
