@@ -2,7 +2,7 @@ import { stripVTControlCharacters } from "node:util";
 import { RULES } from "./rules.js";
 import type { Finding, Report } from "./types.js";
 
-export const VERSION = "0.2.1";
+export const VERSION = "0.2.2";
 export const FORMATS = ["text", "markdown", "sarif", "json"] as const;
 export type Format = (typeof FORMATS)[number];
 
