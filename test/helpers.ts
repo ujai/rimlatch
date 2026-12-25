@@ -38,7 +38,13 @@ export function git(dir: string, ...args: string[]): string {
   });
 }
 
-export function rimlatch(dir: string, ...args: string[]): { status: number | null; stdout: string; stderr: string } {
+export interface RunResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+export function rimlatch(dir: string, ...args: string[]): RunResult {
   const run = spawnSync(process.execPath, [CLI, ...args], { cwd: dir, encoding: "utf8" });
   return { status: run.status, stdout: run.stdout, stderr: run.stderr };
 }
@@ -70,7 +76,7 @@ export function makeRepo(files: Files): string {
 }
 
 /** Applies a working-tree change the way a PR author would: edit, re-snapshot, then run the gate against HEAD. */
-export function checkChange(dir: string, files: Files, ...args: string[]): { status: number | null; stdout: string; stderr: string } {
+export function checkChange(dir: string, files: Files, ...args: string[]): RunResult {
   write(dir, files);
   git(dir, "add", "-A");
   rimlatch(dir, "snapshot");

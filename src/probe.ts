@@ -524,7 +524,7 @@ async function run(options: ProbeOptions, transport: Transport): Promise<Report>
   );
   if (siblings.signal.aborted) throw failure;
 
-  applySuppressions(findings, policy, options.today ?? new Date().toISOString().slice(0, 10), file, (s) => isProbeRule(s.rule));
+  applySuppressions(findings, policy, options.today ?? new Date().toISOString().slice(0, 10), file, (s) => (isProbeRule(s.rule) ? "POL002" : undefined));
   findings.sort(findingOrder);
   return { status: reportStatus(findings), base: null, ratchet: false, probe: { url: display(start), finalUrl: display(landing.url) }, findings };
 }

@@ -16,6 +16,7 @@ export const RULES: Record<string, { severity: Severity; title: string }> = {
   STATIC001: { severity: "review", title: "Third-party script changed or unpinned" },
   POL001: { severity: "review", title: "Policy weakened" },
   POL002: { severity: "block", title: "Invalid suppression" },
+  POL003: { severity: "review", title: "Suppression matches no finding against this base" },
   PROBE001: { severity: "block", title: "Content-Security-Policy missing or unsafe" },
   PROBE002: { severity: "block", title: "HTTPS downgrade or missing or weak Strict-Transport-Security" },
   PROBE003: { severity: "block", title: "No clickjacking protection" },
@@ -36,7 +37,7 @@ export const RULES: Record<string, { severity: Severity; title: string }> = {
 export const isProbeRule = (rule: string): boolean => rule.startsWith("PROBE");
 
 /** Policy findings cannot be waved through by the policy they report on. */
-const NEVER_SUPPRESSIBLE = new Set(["POL001", "POL002"]);
+const NEVER_SUPPRESSIBLE = new Set(["POL001", "POL002", "POL003"]);
 /** Rules that can only fire against a base lock: without one, an unmatched suppression proves nothing. */
 const RATCHET_RULES = new Set(["SURF002", "AUTH001", "AUTH002", "DATA001", "EDGE001", "STATIC001"]);
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE", "ALL"]);
@@ -99,18 +100,19 @@ function suppressionProblem(s: Suppression, maxDays: number, today: string): str
 }
 
 /**
- * Marks the findings each valid suppression covers and adds a `POL002` for every invalid one.
- * `unmatchedIsStale` says whether that suppression proves anything by matching nothing in this run.
+ * Marks the findings each valid suppression covers and adds a `POL002` for every invalid one. A suppression that
+ * matches nothing is reported under `unmatchedRule`'s rule: `POL002` when nothing in this run could have matched it,
+ * `POL003` (review) when a ratchet rule matches nothing against this base alone and another base may still need it.
  */
 export function applySuppressions(
   findings: Finding[],
   policy: Pick<ResolvedPolicy, "suppressions" | "maxSuppressionDays">,
   today: string,
   file: string,
-  unmatchedIsStale: (suppression: Suppression) => boolean,
+  unmatchedRule: (suppression: Suppression) => "POL002" | "POL003" | undefined,
 ): void {
-  const invalid = (target: string, message: string): void => {
-    findings.push({ rule: "POL002", severity: RULES.POL002.severity, target, message, file });
+  const invalid = (target: string, message: string, rule: "POL002" | "POL003" = "POL002"): void => {
+    findings.push({ rule, severity: RULES[rule].severity, target, message, file });
   };
   for (const s of policy.suppressions) {
     const label = `suppression ${s.rule} ${s.target}`;
@@ -121,7 +123,11 @@ export function applySuppressions(
     }
     const hits = findings.filter((f) => f.rule === s.rule && globMatch(s.target, f.target));
     for (const f of hits) f.suppressed = { reason: s.reason, expires: s.expires };
-    if (hits.length === 0 && unmatchedIsStale(s)) invalid(label, "matches zero findings; remove it");
+    if (hits.length === 0) {
+      const rule = unmatchedRule(s);
+      if (rule === "POL002") invalid(label, "matches zero findings; remove it", rule);
+      else if (rule === "POL003") invalid(label, "matches no finding against this base; remove it once no branch still needs it", rule);
+    }
   }
 }
 
@@ -293,7 +299,12 @@ export function evaluate(input: RuleInput): Finding[] {
     (s.rule !== "STATIC001" ||
       head.scriptOrigins.some((o) => !isAllowedScript(policy.allowedScriptOrigins, o) && (globMatch(s.target, `${o.origin} ${o.file}`) || globMatch(s.target, `${o.origin}${o.path} ${o.file}`))));
   // A probe suppression is judged by `rimlatch probe`, the only command that can produce its finding.
-  applySuppressions(findings, policy, input.today, POLICY_FILE, (s) => !isProbeRule(s.rule) && (base !== null || !awaitsRatchet(s)));
+  applySuppressions(findings, policy, input.today, POLICY_FILE, (s) => {
+    if (isProbeRule(s.rule)) return undefined;
+    if (!awaitsRatchet(s)) return "POL002";
+    // A ratchet rule matching nothing against one base may still match against another (staging vs main).
+    return base === null ? undefined : "POL003";
+  });
 
   return findings.sort(findingOrder);
 }
