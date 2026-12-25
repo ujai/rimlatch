@@ -5,7 +5,7 @@ import { delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { MAX_TIMEOUT } from "../src/probe.js";
-import { git, makeRepo, POLICY, rimlatch, rimlatchAsync, serve, site, tempDir, TEXT, write } from "./helpers.js";
+import { commitSnapshot, git, makeRepo, POLICY, rimlatch, rimlatchAsync, serve, site, tempDir, TEXT, write, type Files } from "./helpers.js";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -306,6 +306,60 @@ test("ACTION check: sarif-output and fail-on-review work without url", async (t)
   const clean = await action(t, dir, { "fail-on-review": "true" });
   assert.equal(clean.status, 0, clean.raw);
   assert.match(clean.stdout, /^rimlatch: PASS - /);
+});
+
+test("ACTION check: on a pull_request run the default base is the commit the checked-out merge ref was built on", async (t) => {
+  const query = (where: string): Files => ({
+    "src/db/children.ts": `import { and, eq } from "drizzle-orm";
+import { db } from "./client";
+import { children } from "./schema";
+export const getChild = (id: string, parentId: string) => db.select().from(children).where(${where});
+`,
+  });
+  // The base branch when the event fires: one tenant query without an owner predicate.
+  const dir = makeRepo({ "rimlatch.policy.json": { ...POLICY, tenantTables: ["children"] }, ...query("eq(children.id, id)") });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sha = (ref: string): string => git(dir, "rev-parse", ref).trim();
+  const eventBase = sha("HEAD");
+  // The pull request touches no query, and GitHub builds its merge ref on that base.
+  git(dir, "checkout", "-q", "-b", "pr");
+  write(dir, { "notes.md": "unrelated\n" });
+  commitSnapshot(dir, "pr");
+  git(dir, "checkout", "-q", "--detach", "main");
+  git(dir, "merge", "-q", "--no-ff", "-m", "Merge pr into main", "pr");
+  const mergeRef = sha("HEAD");
+  // Before the job starts, another pull request lands on the base branch and scopes the query.
+  git(dir, "checkout", "-q", "main");
+  write(dir, query("and(eq(children.id, id), eq(children.parentId, parentId))"));
+  commitSnapshot(dir, "scope the query");
+  git(dir, "update-ref", "refs/remotes/origin/main", "main");
+  git(dir, "checkout", "-q", "--detach", mergeRef);
+
+  const event = { GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "main", GITHUB_SHA: mergeRef };
+  const pinned = await action(t, dir, { base: "origin/main" }, event);
+  assert.equal(pinned.status, 0, pinned.raw);
+  assert.equal(pinned.stdout, `rimlatch: PASS - 0 blocking, 0 for review, 0 suppressed (ratchet vs ${eventBase})\n`);
+
+  // Anything but the default base on the merge ref of a pull_request run reaches --base as written: here that is
+  // the moved branch, against which the old query reads as a new one.
+  const moved = (base: string): RegExp =>
+    new RegExp(`^rimlatch: BLOCK - 1 blocking, 0 for review, 0 suppressed \\(ratchet vs ${base}\\)\nBLOCK      DATA001   table children\n           queries without an owner predicate rose from 0 to 1\n$`);
+  const asWritten: [string, Inputs, Env][] = [
+    ["another spelling of the base branch", { base: "refs/remotes/origin/main" }, event],
+    ["another event", { base: "origin/main" }, { ...event, GITHUB_EVENT_NAME: "pull_request_target" }],
+    ["a base branch of another name", { base: "origin/main" }, { ...event, GITHUB_BASE_REF: "release" }],
+    ["a merge commit that is not github.sha", { base: "origin/main" }, { ...event, GITHUB_SHA: sha("pr") }],
+  ];
+  for (const [label, inputs, extra] of asWritten) {
+    const out = await action(t, dir, inputs, extra);
+    assert.equal(out.status, 1, `${label}: ${out.raw}`);
+    assert.match(out.stdout, moved(inputs.base ?? ""), label);
+  }
+  // The pull request's own head, checked out instead of the merge ref, has one parent and no base to read from it.
+  git(dir, "checkout", "-q", "--detach", "pr");
+  const head = await action(t, dir, { base: "origin/main" }, { ...event, GITHUB_SHA: sha("pr") });
+  assert.equal(head.status, 1, head.raw);
+  assert.match(head.stdout, moved("origin/main"));
 });
 
 test("ACTION probe: loopback is refused unless allow-loopback is true, before any request", async (t) => {
