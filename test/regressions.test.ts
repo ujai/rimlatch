@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkChange, makeRepo, POLICY, type Files } from "./helpers.js";
+import { checkChange, commitSnapshot, git, isoDate, makeRepo, POLICY, rimlatch, write, type Files, type RunResult } from "./helpers.js";
 
 /** The bad diff must block (exit 1) with every expected finding; reverting it must pass (exit 0). */
 function assertRegression(dir: string, bad: Files, fixed: Files, expected: RegExp[], ...args: string[]): void {
@@ -166,4 +166,58 @@ test("R5: secret-shaped public env var in source and a .js.map in the build outp
   assertRegression(dir, { "src/lib/db.ts": `export const url = process.env.${pubDb};\n` }, good, [new RegExp(`BUILD001\\s+env:${pubDb}`)]);
   assertRegression(dir, { "out/static/app.js.map": "{}\n" }, good, [/build:out sourcemaps/], "--build", "out");
   assertRegression(dir, { "out/static/app.js": 'const e = { DATABASE_URL: "postgres://u:p@h/db" };\n' }, { "out/static/app.js": "console.log('app');\n" }, [/BUILD001\s+build:out DATABASE_URL/], "--build", "out");
+});
+
+test("R6: a suppression staging already merged is reviewed there, and still covers the promotion to main", () => {
+  const queries = (count: number): Files => {
+    const body = Array.from({ length: count }, (_, i) => `export const all${i} = () => db.select().from(claims);\n`).join("");
+    return { "src/db/claims.ts": `import { db } from "./client";\nimport { claims } from "./schema";\n${body}` };
+  };
+  const policy = (...suppressions: object[]): Files => {
+    return { "rimlatch.policy.json": { ...POLICY, tenantTables: ["claims"], suppressions } };
+  };
+  const suppression = { rule: "DATA001", target: "table claims", reason: "staff-only report across families", expires: isoDate(30) };
+  const againstMain = (): RunResult => rimlatch(dir, "check", "--base", "main");
+  const suppressedRise = /SUPPRESSED DATA001\s+table claims\n\s+queries without an owner predicate rose from 1 to 2/;
+  const unmatched = /REVIEW\s+POL003\s+suppression DATA001 table claims\n\s+matches no finding against this base; remove it once no branch still needs it/;
+
+  const dir = makeRepo({ ...policy(), ...queries(1) });
+  git(dir, "checkout", "-q", "-b", "staging");
+
+  // The feature PR that adds the query and its suppression has merged into staging; main has neither yet.
+  write(dir, { ...policy(suppression), ...queries(2) });
+  commitSnapshot(dir, "feature: staff report");
+  const promotion = againstMain();
+  assert.equal(promotion.status, 0, promotion.stdout + promotion.stderr);
+  assert.match(promotion.stdout, suppressedRise);
+
+  // The next PR into staging: its base already holds the rise, so the suppression matches nothing there.
+  const next = checkChange(dir, { "src/lib/one.ts": "export const one = 1;\n" });
+  assert.equal(next.status, 0, next.stdout + next.stderr);
+  assert.match(next.stdout, /^rimlatch: REVIEW - 0 blocking, 1 for review, 0 suppressed /);
+  assert.match(next.stdout, unmatched);
+  commitSnapshot(dir, "feature: unrelated");
+  assert.match(againstMain().stdout, suppressedRise);
+
+  // Taking the suppression out on staging is what blocks the promotion.
+  write(dir, policy());
+  commitSnapshot(dir, "drop the suppression too early");
+  const blocked = againstMain();
+  assert.equal(blocked.status, 1, blocked.stdout + blocked.stderr);
+  assert.match(blocked.stdout, /BLOCK\s+DATA001\s+table claims\n\s+queries without an owner predicate rose from 1 to 2/);
+
+  // Putting it back is a PR into staging, where it matches nothing: reviewed, not blocked.
+  const restored = checkChange(dir, policy(suppression));
+  assert.equal(restored.status, 0, restored.stdout + restored.stderr);
+  assert.match(restored.stdout, /REVIEW\s+POL001\s+added suppressions DATA001 table claims/);
+  assert.match(restored.stdout, unmatched);
+  commitSnapshot(dir, "restore the suppression");
+  assert.equal(againstMain().status, 0);
+
+  // Promoted: main holds the rise, and removing the suppression leaves nothing to report.
+  git(dir, "branch", "-f", "main", "staging");
+  assert.match(againstMain().stdout, unmatched);
+  const removed = checkChange(dir, policy());
+  assert.equal(removed.status, 0, removed.stdout + removed.stderr);
+  assert.match(removed.stdout, /^rimlatch: PASS /);
 });

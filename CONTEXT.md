@@ -23,5 +23,5 @@ Use these terms verbatim in code, docs, findings and reviews. Aliases in the rig
 | **tenant query** | A Drizzle `.from/.update/.delete(<tenant table>)` chain, counted `scoped` when a `.where(...)` names an owner column, else `unscoped`. | "RLS", "tenant check" |
 | **finding** | One rule result with a severity, a target and a message. | "issue", "violation", "alert" |
 | **block** / **review** | The only two severities. `block` fails the gate (CLI exit 1); `review` is surfaced for a human and passes (CLI exit 0; the action exits 1 on it only under `fail-on-review: true`). | "error", "warning", "critical" |
-| **suppression** | A dated, reasoned policy entry that silences matching findings until it expires. `POL001` and `POL002` are never suppressible. | "ignore", "waiver", "allowlist" |
+| **suppression** | A dated, reasoned policy entry that silences matching findings until it expires. `POL001`, `POL002` and `POL003` are never suppressible. | "ignore", "waiver", "allowlist" |
 | **weakening** | A policy change that loosens the gate (new public route, new suppression, removed symbol or tenant table). Always a `POL001` review finding. | "policy drift" |

@@ -146,6 +146,53 @@ test("POL002: only a live, reasoned, matching suppression silences a finding", (
   assert.match(pol002(withSuppression({ rule: "CF002", target: CF002_TARGET, reason: "x", expires: "2026-02-30" }).findings)[0], /invalid expires date/);
 });
 
+test("POL003: an unmatched ratchet suppression is reviewed, never suppressible, and still errors when invalid", () => {
+  const suppression = (s: object = {}): object => ({
+    rule: "DATA001",
+    target: "table children",
+    reason: "staging promotion",
+    expires: isoDate(30),
+    ...s,
+  });
+  const dir = makeRepo({
+    "rimlatch.policy.json": { ...POLICY, tenantTables: ["children"], suppressions: [suppression()] },
+    "src/db/q.ts": "export const all = () => db.select().from(children);\n",
+  });
+  const ratcheted = jsonReport(dir, "--base", "HEAD");
+  assert.equal(ratcheted.status, 0, "POL003 is review-only");
+  assert.deepEqual(ratcheted.findings, [
+    {
+      rule: "POL003",
+      severity: "review",
+      target: "suppression DATA001 table children",
+      message: "matches no finding against this base; remove it once no branch still needs it",
+      file: "rimlatch.policy.json",
+    },
+  ]);
+
+  // POL003 cannot itself be suppressed.
+  write(dir, { "rimlatch.policy.json": { ...POLICY, tenantTables: ["children"], suppressions: [suppression(), suppression({ rule: "POL003", target: "*" })] } });
+  const self = jsonReport(dir, "--base", "HEAD");
+  assert.equal(self.status, 1);
+  assert.deepEqual(self.findings.filter((f) => f.rule === "POL002").map((f) => f.message), ["POL003 can never be suppressed"]);
+
+  // An invalid ratchet suppression is still POL002, with no POL003 beside it.
+  write(dir, { "rimlatch.policy.json": { ...POLICY, tenantTables: ["children"], suppressions: [suppression({ expires: isoDate(-1) })] } });
+  const expired = jsonReport(dir, "--base", "HEAD");
+  assert.equal(expired.status, 1);
+  assert.deepEqual(expired.findings.map((f) => [f.rule, f.message]), [["POL002", `expired on ${isoDate(-1)}`]]);
+
+  // A head-only rule's unmatched suppression stays a POL002 block even with a base.
+  write(dir, {
+    "rimlatch.policy.json": { ...POLICY, suppressions: [{ rule: "CF001", target: "wrangler.toml#default vars.GONE_TOKEN", reason: "stale", expires: isoDate(30) }] },
+    "wrangler.toml": WRANGLER_LOCKED,
+  });
+  const headOnly = jsonReport(dir, "--base", "HEAD");
+  assert.equal(headOnly.status, 1);
+  assert.deepEqual(headOnly.findings.filter((f) => f.rule === "POL002").map((f) => f.message), ["matches zero findings; remove it"]);
+  assert.deepEqual(headOnly.findings.filter((f) => f.rule === "POL003"), []);
+});
+
 test("Astro endpoints honour prerender and the configured output", () => {
   const files = (output: string): Files => ({
     "astro.config.mjs": `import { defineConfig } from "astro/config";\nexport default defineConfig({ output: "${output}" });\n`,

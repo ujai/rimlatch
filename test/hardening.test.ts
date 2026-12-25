@@ -232,11 +232,14 @@ test("STATIC001 suppressions: without a base, only one a script on the page coul
   assert.deepEqual(findings(pinned, suppressed("https://gone.test *")), stale);
   assert.deepEqual(findings(pinned, suppressed("https://cdn.test *", { allowedScriptOrigins: ["https://cdn.test"] })), stale);
 
-  // With the ratchet run, the origin is known to base and the suppression has nothing left to wait for.
+  // With the ratchet run, the origin is known to base and the suppression has nothing left to wait for, but another
+  // base might still need it: reviewed as POL003, not blocked.
   const repo = makeRepo({ [policy]: suppressed("https://cdn.test index.html"), "index.html": pinned });
   t.after(() => rmSync(repo, { recursive: true }));
   assert.deepEqual(check({ dir: repo }).findings, []);
-  assert.deepEqual(check({ dir: repo, base: "HEAD" }).findings.map((f) => `${f.rule} ${f.message}`), stale);
+  assert.deepEqual(check({ dir: repo, base: "HEAD" }).findings.map((f) => `${f.rule} ${f.message}`), [
+    "POL003 matches no finding against this base; remove it once no branch still needs it",
+  ]);
 });
 
 test("Reports drop bidi controls and line separators, and a Markdown cell cannot mention or emphasise", () => {
