@@ -34,6 +34,11 @@ const UNTRUSTED_ORIGIN = "https://rimlatch-probe-untrusted.invalid";
 const REFERRER_POLICIES = new Set(["no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin", "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url"]);
 const SAME_SITE = new Set(["strict", "lax", "none"]);
 /**
+ * Where one cookie ends in a comma-joined list of them: a comma that a `name=` follows. The comma in
+ * `Expires=Wed, 21 Oct 2026 07:28:00 GMT` is followed by a space-separated date and starts nothing.
+ */
+const NEXT_COOKIE = /,(?=\s*[^;,=\s]+=)/;
+/**
  * Sources that name no host: a bare `http:` or `https:` scheme (group 1), or a `*` host with or without a scheme
  * (group 2), a port (group 3: `*` or digits) and a trailing `/`.
  */
@@ -199,19 +204,27 @@ export function inspectHeaders(url: URL, headers: Headers, policy: ResolvedProbe
   return findings;
 }
 
-/** The cookie-flag findings for the `Set-Cookie` headers of one response. */
-export function inspectCookies(url: URL, setCookies: readonly string[]): Finding[] {
+/** A cookie's name and its attributes: keys and values trimmed and lower-cased, `""` for one without a value. */
+function parseCookie(cookie: string): { name: string; flags: Map<string, string> } {
+  const [pair, ...attributes] = cookie.split(";");
+  const flags = new Map<string, string>();
+  for (const attribute of attributes) {
+    // The value is everything after the first `=`: `Path=/=x` is the path `/=x`, not `/`.
+    const equals = attribute.indexOf("=");
+    const key = equals === -1 ? attribute : attribute.slice(0, equals);
+    flags.set(key.trim().toLowerCase(), equals === -1 ? "" : attribute.slice(equals + 1).trim().toLowerCase());
+  }
+  return { name: pair.split("=")[0].trim(), flags };
+}
+
+/**
+ * The cookie findings for one response: the flags of its `Set-Cookie` headers, and the HttpOnly cookies its
+ * `x-middleware-set-cookie` header (`internal`, null when absent) repeats.
+ */
+export function inspectCookies(url: URL, setCookies: readonly string[], internal: string | null = null): Finding[] {
   const findings: Finding[] = [];
   for (const cookie of setCookies) {
-    const [pair, ...attributes] = cookie.split(";");
-    const flags = new Map<string, string>();
-    for (const attribute of attributes) {
-      // The value is everything after the first `=`: `Path=/=x` is the path `/=x`, not `/`.
-      const equals = attribute.indexOf("=");
-      const key = equals === -1 ? attribute : attribute.slice(0, equals);
-      flags.set(key.trim().toLowerCase(), equals === -1 ? "" : attribute.slice(equals + 1).trim().toLowerCase());
-    }
-    const name = pair.split("=")[0].trim();
+    const { name, flags } = parseCookie(cookie);
     const target = `${display(url)} cookie ${name}`;
     const sameSite = flags.get("samesite");
     // A browser discards a prefixed cookie that breaks its prefix's promise, so the application never gets it back.
@@ -229,6 +242,17 @@ export function inspectCookies(url: URL, setCookies: readonly string[]): Finding
     if (!flags.has("httponly")) findings.push(finding("PROBE012", target, "missing HttpOnly"));
     if (sameSite === undefined) findings.push(finding("PROBE012", target, "missing SameSite"));
     else if (!SAME_SITE.has(sameSite)) findings.push(finding("PROBE012", target, "SameSite is not Strict, Lax or None"));
+  }
+  // Next.js hands on the cookies a proxy or an Edge runtime route sets in `x-middleware-set-cookie`, comma-joined.
+  // The header is internal; a release that leaves it on the public response (GHSA-f3mh-rxg3-f5g2) repeats each
+  // cookie's value where any script on the origin can read it with `fetch`, HttpOnly or not.
+  const exposed = new Set<string>();
+  for (const cookie of (internal ?? "").split(NEXT_COOKIE)) {
+    const { name, flags } = parseCookie(cookie);
+    if (flags.has("httponly")) exposed.add(name);
+  }
+  for (const name of exposed) {
+    findings.push(finding("PROBE014", `${display(url)} cookie ${name}`, "HttpOnly cookie repeated in the x-middleware-set-cookie response header, which scripts can read"));
   }
   return findings;
 }
@@ -410,7 +434,7 @@ async function run(options: ProbeOptions, transport: Transport): Promise<Report>
   let landing: Fetched;
   for (let hop = 0, url = start; ; hop++) {
     const res = await get(url);
-    if (rules.checkCookies) findings.push(...inspectCookies(url, res.headers.getSetCookie()));
+    if (rules.checkCookies) findings.push(...inspectCookies(url, res.headers.getSetCookie(), res.headers.get("x-middleware-set-cookie")));
     const location = REDIRECT.has(res.status) ? res.headers.get("location") : null;
     if (location === null) {
       landing = res;
