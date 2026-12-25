@@ -17,8 +17,9 @@
  *    - `wrangler deploy --dry-run`, which needs no account and deploys nothing, must accept the Worker fixture's
  *      `wrangler.jsonc`;
  *    - a copy of rimlatch must typecheck and pass its suite on TypeScript 6, the last major with the classic
- *      JavaScript compiler API. TypeScript 7 dropped `createSourceFile` from the main export. The move to 7
- *      belongs in a Dependabot major update, not in the weekly fixture checks.
+ *      JavaScript compiler API. CI runs the 6 in `package-lock.json`; this runs the newest 6, which the range in
+ *      `package.json` lets an install resolve. TypeScript 7 dropped `createSourceFile` from the main export and
+ *      is declined for now (MAINTENANCE.md).
  *
  * Full runs execute the downloaded upstream compilers locally.
  *

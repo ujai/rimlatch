@@ -28,9 +28,9 @@ A request that fits neither source, or fails one of the three conditions, is dec
 The canary has two halves:
 
 - **Fixture recall.** One fixture app per adapter in a temporary git repository. `rimlatch snapshot` must put every expected entry, proxy and Worker config in the lock.
-- **Upstream drift.** In a temporary directory, `typescript@latest` typechecks the Next.js and Astro fixtures against `next@latest` and `astro@latest`. The latest wrangler must accept the Worker fixture's `wrangler.jsonc` with `wrangler deploy --dry-run`. A separate copy of rimlatch must typecheck and pass its tests on `typescript@6`, the last major with the classic JavaScript compiler API.
+- **Upstream drift.** In a temporary directory, `typescript@latest` typechecks the Next.js and Astro fixtures against `next@latest` and `astro@latest`. The latest wrangler must accept the Worker fixture's `wrangler.jsonc` with `wrangler deploy --dry-run`. A separate copy of rimlatch must typecheck and pass its tests on `typescript@6`, the last major with the classic JavaScript compiler API. `package.json` takes TypeScript 5 and 6 (`^5.8.3 || ^6`). CI and the action run the 6 that `package-lock.json` resolves, and the canary the newest 6. No job runs 5: it stays in the range so a project that already has it gets no second copy.
 
-TypeScript 7 removed `createSourceFile` from the main JavaScript export. Review that move in the Dependabot major update so the known incompatibility does not mask changes in Next.js, Astro or wrangler each week.
+TypeScript 7 is declined for now. It removed `createSourceFile` from the main JavaScript export, and the parser it ships instead runs a native child process, which invariant 4 does not allow `snapshot` and `check`. It also reparses JSDoc into real nodes in JavaScript files, which moved the lock of a test repository. Dependabot has been told to ignore that major (`@dependabot ignore this major version` on #16), so no PR will raise it again: take it up when `typescript` ships an in-process parser.
 
 To run it locally after `npm run build`:
 
@@ -46,7 +46,7 @@ When a run fails, the line that says `FAIL` names the half:
 | An adapter under `fixture recall` | An extractor stopped yielding a record for a shape the README documents. | Fix the extractor and add the regression case. |
 | `the Next.js fixture typechecks`, `the Astro fixture typechecks` | Upstream renamed or removed an export, a signature or a config key the fixture uses. | Read the release notes. If a file name, export name or config key an extractor reads has moved, change the extractor, its regression case and the fixture together. If only types moved, change the fixture. |
 | `wrangler accepts apps/api/wrangler.jsonc` | wrangler no longer takes a key the fixture sets. | Read how `src/extractors/cloudflare.ts` takes that key, and change both if it has moved. |
-| `rimlatch typechecks on typescript 6`, `rimlatch's test suite passes on it` | The copy failed on the latest TypeScript 6 release. | Compare the diagnostics or failing tests with the compiler in `package-lock.json`. TypeScript 6 is outside the `^5.8.3` range in `package.json`. If only 6 fails, fix compatibility before widening that range. Review TypeScript 7 separately in the Dependabot PR. |
+| `rimlatch typechecks on typescript 6`, `rimlatch's test suite passes on it` | The copy failed on the latest TypeScript 6 release. | Compare the diagnostics or failing tests with the compiler in `package-lock.json`, an earlier 6. The `^5.8.3 || ^6` range in `package.json` lets an install of the package resolve the failing release, so users can hit it. Fix compatibility, or cap the range below that release until it is fixed. |
 
 ## Quarterly review
 
