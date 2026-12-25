@@ -269,6 +269,10 @@ rimlatch is a regression gate over *declared, syntactic* signals. It tells you a
 
 A passing gate means no unsuppressed `block` findings. It does not mean the app is secure.
 
+## Who fixes findings and leaves the CI gate?
+
+`rimlatch` is free and MIT-licensed, and most teams can install the gate themselves using the quick start above. If you want the author to read the handlers that touch customer data, work through blocking findings as pull requests, add cross-tenant IDOR tests in the time the week has left, and wire `rimlatch` into your CI with a written handover, Sorvard runs a fixed-price one-week [hardening sprint](https://sorvard.com) for Next.js, Astro and Cloudflare apps.
+
 ## Related
 
 - [`ujai/mcpobserve`](https://github.com/ujai/mcpobserve) — sibling SRE tool: observability for MCP servers. rimlatch gates what changes before merge; mcpobserve watches what runs after.
