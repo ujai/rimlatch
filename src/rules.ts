@@ -29,6 +29,7 @@ export const RULES: Record<string, { severity: Severity; title: string }> = {
   PROBE011: { severity: "block", title: "Cookie can travel without Secure" },
   PROBE012: { severity: "review", title: "Cookie missing HttpOnly or SameSite" },
   PROBE013: { severity: "review", title: "Cookie breaks its __Host- or __Secure- prefix" },
+  PROBE014: { severity: "block", title: "HttpOnly cookie exposed in a response header" },
 };
 
 /** Rules only `rimlatch probe` can fire; `check` never sees their findings. */

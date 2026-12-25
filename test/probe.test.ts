@@ -395,6 +395,40 @@ test("PROBE011/012: insecure Set-Cookie flags are reported per cookie", async (t
   );
 });
 
+test("PROBE014: an HttpOnly cookie repeated in x-middleware-set-cookie blocks, on the landing response or a redirect", async (t) => {
+  const session = "sid=1; HttpOnly; Secure; SameSite=Lax";
+  const message = "HttpOnly cookie repeated in the x-middleware-set-cookie response header, which scripts can read";
+  const cli = async (headers: Record<string, string | string[]>): Promise<{ status: number | null; stdout: string }> => {
+    const { url } = await serve(t, site({ "/": { headers } }));
+    return rimlatchAsync(tempDir(t), "probe", url, "--allow-loopback");
+  };
+
+  const leaked = await cli({ "set-cookie": [session], "x-middleware-set-cookie": session });
+  assert.equal(leaked.status, 1, leaked.stdout);
+  assert.match(leaked.stdout, new RegExp(`^rimlatch: BLOCK - 1 blocking, 0 for review, 0 suppressed[^\\n]*\\nBLOCK      PROBE014  http://127\\.0\\.0\\.1:\\d+/ cookie sid\\n +${message}\\n$`));
+
+  const fixed = await cli({ "set-cookie": [session] });
+  assert.equal(fixed.status, 0, fixed.stdout);
+  assert.match(fixed.stdout, /^rimlatch: PASS - 0 blocking, 0 for review, 0 suppressed[^\n]*\n$/);
+
+  // A cookie without HttpOnly is readable by scripts already: the header gives nothing away.
+  const readable = await cli({ "set-cookie": ["theme=dark; Secure; SameSite=Lax"], "x-middleware-set-cookie": "theme=dark; Secure; SameSite=Lax" });
+  assert.equal(readable.status, 0, readable.stdout);
+  assert.match(readable.stdout, /^rimlatch: REVIEW - 0 blocking, 1 for review, 0 suppressed[^\n]*\nREVIEW     PROBE012  [^\n]+ cookie theme\n +missing HttpOnly\n$/);
+
+  // A redirect on the way is judged like the landing response, and `checkCookies: false` turns the rule off with the others.
+  const redirecting = await serve(t, site({ "/": { status: 302, headers: { location: "/home", "x-middleware-set-cookie": session } }, "/home": {} }));
+  assert.deepEqual(hits(await run(t, redirecting.url)), [`PROBE014 / cookie sid: ${message}`]);
+  assert.deepEqual(hits(await run(t, redirecting.url, { dir: tempDir(t, { ...POLICY, probe: { checkCookies: false } }) })), []);
+
+  // The header is a comma-joined list: the comma in an Expires date starts no cookie, and a name is reported once.
+  const joined = "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly,theme=dark; Path=/, sid=2; Path=/; httponly,a=3; HttpOnly";
+  assert.deepEqual(
+    inspectCookies(new URL("https://app.test/login?next=/"), [], joined).map((f) => `${f.severity} ${f.rule} ${f.target}`),
+    ["block PROBE014 https://app.test/login cookie a", "block PROBE014 https://app.test/login cookie sid"],
+  );
+});
+
 test("SSRF: address classes cover loopback, private and reserved ranges in both families", () => {
   const classes: Record<string, string[]> = {
     loopback: ["127.0.0.1", "127.255.255.254", "::1", "::ffff:127.0.0.1", "::ffff:7f00:1", "::127.0.0.1", "64:ff9b::7f00:1"],
