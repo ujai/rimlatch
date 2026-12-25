@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Upstream canary: does rimlatch still see a known surface, and have TypeScript, Next.js, Astro or wrangler moved
- * away from what its extractors read? Run monthly by `.github/workflows/upstream-canary.yml`.
+ * away from what its extractors read? Run weekly by `.github/workflows/upstream-canary.yml`.
  *
  *   node scripts/upstream-canary.mjs                   fixture recall, then the upstream drift checks
  *   node scripts/upstream-canary.mjs --fixtures-only   fixture recall alone: offline, nothing is installed
@@ -18,7 +18,7 @@
  *      `wrangler.jsonc`;
  *    - a copy of rimlatch must typecheck and pass its suite on TypeScript 6, the last major with the classic
  *      JavaScript compiler API. TypeScript 7 dropped `createSourceFile` from the main export. The move to 7
- *      belongs in a Dependabot major update, not in the monthly fixture checks.
+ *      belongs in a Dependabot major update, not in the weekly fixture checks.
  *
  * Full runs execute the downloaded upstream compilers locally.
  *
