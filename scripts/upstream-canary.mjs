@@ -16,9 +16,9 @@
  *      key in a file shape the extractors read shows up here first;
  *    - `wrangler deploy --dry-run`, which needs no account and deploys nothing, must accept the Worker fixture's
  *      `wrangler.jsonc`;
- *    - a copy of rimlatch's own sources and tests, with its locked dependencies installed by `npm ci`, must
- *      typecheck and pass its suite on the newest `typescript`, whose compiler API the extractors are written
- *      against.
+ *    - a copy of rimlatch must typecheck and pass its suite on TypeScript 6, the last major with the classic
+ *      JavaScript compiler API. TypeScript 7 dropped `createSourceFile` from the main export. The move to 7
+ *      belongs in a Dependabot major update, not in the monthly fixture checks.
  *
  * Full runs execute the downloaded upstream compilers locally.
  *
@@ -40,6 +40,8 @@ const ROOT = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
 const LOCK_FILE = "rimlatch.lock.json";
 /** What the drift checks follow, always at `@latest`. */
 const UPSTREAM = ["typescript", "next", "astro", "wrangler"];
+/** TypeScript 6 is the last major with the classic JavaScript compiler API rimlatch uses. */
+const RIMLATCH_COMPILER = "typescript@6";
 /** Types the Next.js fixture is checked against. `next` ships neither; a Next.js app installs both beside it. */
 const TYPE_SUPPORT = ["@types/node", "@types/react"];
 /** What rimlatch's own typecheck and suite read. `action.yml` is there because `test/action.test.ts` runs its script. */
@@ -292,12 +294,24 @@ export const GET: APIRoute = () => Response.json({ status: "ok" });
       [ASTRO_ACTIONS]: `import { defineAction } from "astro:actions";
 import { z } from "astro/zod";
 
+function requireUser(request: Request): void {
+  if (!request.headers.get("cf-access-authenticated-user-email")) throw new Error("Unauthorised");
+}
+
+function rateLimit(request: Request): void {
+  if (request.headers.has("x-rate-limited")) throw new Error("Too many requests");
+}
+
 export const server = {
   newsletter: {
     subscribe: defineAction({
       accept: "form",
       input: z.object({ email: z.string().email() }),
-      handler: async ({ email }) => ({ subscribed: email }),
+      handler: async ({ email }, { request }) => {
+        requireUser(request);
+        rateLimit(request);
+        return { subscribed: email };
+      },
     }),
   },
 };
@@ -306,7 +320,7 @@ export const server = {
     expect: {
       entries: [
         entry("astro", "route", "GET", "/api/health", ASTRO_HEALTH),
-        entry("astro", "server-action", "POST", `action:${ASTRO_ACTIONS}#newsletter.subscribe`, ASTRO_ACTIONS),
+        entry("astro", "server-action", "POST", `action:${ASTRO_ACTIONS}#newsletter.subscribe`, ASTRO_ACTIONS, [inline("requireUser")], ["rateLimit"]),
       ],
     },
   },
@@ -543,13 +557,13 @@ function upstreamDrift(upstream, repo, work) {
     ),
   ];
 
-  // A copy with its own `node_modules`: the locked dependencies, and `typescript` replaced by the newest release.
+  // Replace the compiler from package-lock.json in the rimlatch copy only. The fixtures use typescript@latest.
   const copy = join(work, "rimlatch");
   for (const name of RIMLATCH_FILES) cpSync(join(ROOT, name), join(copy, name), { recursive: true });
   const ci = run("npm", ["ci", "--ignore-scripts"], copy);
   if (ci.status !== 0) throw new Stop(2, `npm ci failed in the rimlatch copy:\n${ci.output}`);
-  const install = run("npm", ["install", "--no-save", "--no-audit", "--no-fund", "--ignore-scripts", "typescript@latest"], copy);
-  if (install.status !== 0) throw new Stop(2, `npm install typescript@latest failed in the rimlatch copy:\n${install.output}`);
+  const install = run("npm", [...NPM_INSTALL, "--no-save", RIMLATCH_COMPILER], copy);
+  if (install.status !== 0) throw new Stop(2, `npm install ${RIMLATCH_COMPILER} failed in the rimlatch copy:\n${install.output}`);
   const typechecks = driftCheck(`rimlatch typechecks on ${versions(copy, ["typescript"])}`, "npm", ["run", "typecheck"], copy);
   results.push(typechecks);
   // `npm test` builds first, so on a failed typecheck it would only print the same diagnostics again.

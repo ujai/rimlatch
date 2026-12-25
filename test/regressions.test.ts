@@ -52,6 +52,34 @@ test("R1: a new unguarded Next.js route blocks until it is guarded or declared p
   assert.match(declared.stdout, /REVIEW\s+POL001\s+added publicRoutes GET \/api\/export/);
 });
 
+test("R1: an Astro action needs a guard when added and must keep it afterwards", () => {
+  const app = { "astro.config.mjs": "export default {};\n", "rimlatch.policy.json": POLICY };
+  const action = (guard: string): Files => ({
+    "src/actions/index.ts": `import { defineAction } from "astro:actions";
+export const server = { save: defineAction({ handler: async () => { ${guard} return true; } }) };
+`,
+  });
+  const good = action("await requireUser();");
+  const bad = action("");
+  assertRegression(makeRepo(app), bad, good, [/BLOCK\s+AUTH002\s+POST action:src\/actions\/index\.ts#save\n/]);
+  assertRegression(makeRepo({ ...app, ...good }), bad, good, [/BLOCK\s+AUTH001\s+POST action:src\/actions\/index\.ts#save\n\s+lost guard requireUser/]);
+});
+
+test("R1: a guard in an Astro action's input does not guard its handler", () => {
+  const dir = makeRepo({ "astro.config.mjs": "export default {};\n", "rimlatch.policy.json": POLICY });
+  const action = (options: string): Files => ({
+    "src/actions/index.ts": `import { defineAction } from "astro:actions";
+export const server = { save: defineAction({ ${options} }) };
+`,
+  });
+  assertRegression(
+    dir,
+    action("input: check(requireUser()), handler: async () => true"),
+    action("input: check(), handler: async () => { await requireUser(); return true; }"),
+    [/BLOCK\s+AUTH002\s+POST action:src\/actions\/index\.ts#save\n/],
+  );
+});
+
 test("R2: dropping the Drizzle parentId tenant predicate blocks", () => {
   const query = (where: string): Files => ({
     "src/db/children.ts": `import { and, eq } from "drizzle-orm";
