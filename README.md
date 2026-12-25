@@ -277,7 +277,7 @@ npm run typecheck
 npm test        # builds, then runs the node:test suites, including the R1-R5 regression repos and the loopback-only probe suite
 ```
 
-A monthly workflow, the upstream canary, snapshots one fixture app per adapter (failing if an expected entry, proxy or Worker config goes missing from the lock), typechecks the Next.js and Astro fixtures against the newest `typescript`, `next` and `astro`, runs `wrangler deploy --dry-run` on the Worker config, and typechecks and tests a copy of rimlatch on `typescript@6`. To run the offline half after a build:
+A weekly workflow, the upstream canary, snapshots one fixture app per adapter (failing if an expected entry, proxy or Worker config goes missing from the lock), typechecks the Next.js and Astro fixtures against the newest `typescript`, `next` and `astro`, runs `wrangler deploy --dry-run` on the Worker config, and typechecks and tests a copy of rimlatch on `typescript@6`. To run the offline half after a build:
 
 ```sh
 node scripts/upstream-canary.mjs --fixtures-only
