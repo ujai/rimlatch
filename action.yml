@@ -6,7 +6,11 @@ branding:
 
 inputs:
   base:
-    description: Git ref to ratchet against. Defaults to the pull request's base branch; empty skips the ratchet. Ignored when url is set.
+    description: >-
+      Git ref to ratchet against. Defaults to the pull request's base branch, `origin/<base branch>`. On a
+      pull_request run that checked out the merge ref, that default is read as the commit the merge ref was built
+      on (the first parent of HEAD), so the verdict does not depend on when the job starts. Empty skips the
+      ratchet. Ignored when url is set.
     default: ${{ github.base_ref && format('origin/{0}', github.base_ref) || '' }}
   dir:
     description: >-
@@ -166,7 +170,20 @@ runs:
           if [ "$RL_ALLOW_LOOPBACK" = true ]; then refuse "allow-loopback: only probe takes it; set url as well"; fi
           inside_workspace dir "$RL_DIR"
           args=(check --dir="$RL_DIR")
-          if [ -n "$RL_BASE" ]; then args+=(--base="$RL_BASE"); fi
+          if [ -n "$RL_BASE" ]; then
+            base=$RL_BASE
+            # origin/<base branch>, the default, is wherever that branch points when the job starts, while the merge
+            # ref a pull_request run checks out was built when the event fired: a job that starts late would be
+            # ratcheted against commits its pull request never saw. The base that merge ref was built on is its
+            # first parent, so the default is read as that commit, and only when HEAD is that merge ref
+            # (github.sha, two parents). Any other base, event or checkout reaches --base as written.
+            if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ -n "${GITHUB_BASE_REF:-}" ] && [ "$base" = "origin/$GITHUB_BASE_REF" ]; then
+              parents=$(git -c core.fsmonitor=false -C "$inside" rev-list --parents -n 1 HEAD 2> /dev/null) || parents=""
+              read -r head first second more <<< "$parents" || :
+              if [ -n "$second" ] && [ -z "$more" ] && [ "$head" = "${GITHUB_SHA:-}" ]; then base=$first; fi
+            fi
+            args+=(--base="$base")
+          fi
           if [ -n "$RL_BUILD" ]; then args+=(--build="$RL_BUILD"); fi
         fi
         markdown=""
