@@ -1,5 +1,5 @@
 import ts from "typescript";
-import { dottedName, exportsOf, propName, STAR_EXPORT, str, unwrap, walk } from "../ast.js";
+import { dottedName, exportsOf, localDecls, propName, STAR_EXPORT, str, unwrap, walk } from "../ast.js";
 import { addCorsRule, addEntry, HTTP_METHODS, projectRoots, type Ctx } from "./shared.js";
 
 const CONFIG = /^astro\.config\.[cm]?[jt]s$/;
@@ -36,6 +36,40 @@ function actionName(call: ts.Node): string {
   return names.join(".") || "default";
 }
 
+function nestedName(node: ts.Node): string | undefined {
+  if (ts.isVariableDeclaration(node)) {
+    const statement = node.parent.parent;
+    if (ts.isVariableStatement(statement) && ts.isSourceFile(statement.parent)) return;
+  } else if (ts.isFunctionDeclaration(node)) {
+    if (ts.isSourceFile(node.parent)) return;
+  } else if (!ts.isParameter(node) && !ts.isBindingElement(node) && !ts.isFunctionExpression(node)) {
+    return;
+  }
+  return node.name && ts.isIdentifier(node.name) ? node.name.text : undefined;
+}
+
+function localValue(node: ts.Node, shadowed: ReadonlySet<string>): ts.Node {
+  const value = unwrap(node);
+  if (!ts.isIdentifier(value) || shadowed.has(value.text)) return value;
+  return unwrap(localDecls(value.getSourceFile()).get(value.text) ?? value);
+}
+
+function actionHandler(call: ts.CallExpression, shadowed: ReadonlySet<string>): ts.Node | undefined {
+  const options = call.arguments[0] && localValue(call.arguments[0], shadowed);
+  if (!options || !ts.isObjectLiteralExpression(options)) return;
+  // A later spread or computed key could replace an earlier handler.
+  for (let i = options.properties.length - 1; i >= 0; i--) {
+    const property = options.properties[i];
+    if (ts.isSpreadAssignment(property) || ts.isComputedPropertyName(property.name)) return;
+    if (propName(property.name) !== "handler") continue;
+    if (ts.isMethodDeclaration(property)) return property;
+    if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) return;
+    const handler = localValue(ts.isPropertyAssignment(property) ? property.initializer : property.name, shadowed);
+    if (ts.isFunctionLike(handler) || ts.isCallExpression(handler)) return handler;
+    return;
+  }
+}
+
 export function extractAstro(ctx: Ctx): void {
   const roots = projectRoots(ctx.repo, CONFIG, "astro");
   if (roots.length === 0) return;
@@ -58,10 +92,19 @@ export function extractAstro(ctx: Ctx): void {
         }
         addCorsRule(ctx, file, target);
       } else if (ACTIONS.test(rel)) {
+        // A later declaration can shadow a name used by an earlier action.
+        const shadowed = new Set<string>();
+        const actions: ts.CallExpression[] = [];
         walk(ctx.sf(file), (node) => {
-          if (!ts.isCallExpression(node) || dottedName(node.expression) !== "defineAction") return;
-          addEntry(ctx, { kind: "server-action", framework: "astro", method: "POST", target: `action:${file}#${actionName(node)}`, file, rendered: "server", routing: "file" }, node);
+          const name = nestedName(node);
+          if (name) shadowed.add(name);
+          if (ts.isCallExpression(node) && dottedName(node.expression) === "defineAction") actions.push(node);
         });
+        for (const node of actions) {
+          // Keep unreadable entries without crediting calls in the options.
+          const handler = actionHandler(node, shadowed) ?? node.expression;
+          addEntry(ctx, { kind: "server-action", framework: "astro", method: "POST", target: `action:${file}#${actionName(node)}`, file, rendered: "server", routing: "file" }, handler);
+        }
       }
     }
   }

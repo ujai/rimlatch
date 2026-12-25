@@ -28,7 +28,9 @@ A request that fits neither source, or fails one of the three conditions, is dec
 The canary has two halves:
 
 - **Fixture recall.** One fixture app per adapter in a temporary git repository. `rimlatch snapshot` must put every expected entry, proxy and Worker config in the lock.
-- **Upstream drift.** The newest `typescript`, `next`, `astro` and `wrangler` are installed into a temporary directory, never into this repository. The Next.js and Astro fixtures must typecheck against them, `wrangler deploy --dry-run` must accept the Worker fixture's `wrangler.jsonc`, and a copy of rimlatch's sources and tests must typecheck and pass on the newest `typescript`.
+- **Upstream drift.** In a temporary directory, `typescript@latest` typechecks the Next.js and Astro fixtures against `next@latest` and `astro@latest`. The latest wrangler must accept the Worker fixture's `wrangler.jsonc` with `wrangler deploy --dry-run`. A separate copy of rimlatch must typecheck and pass its tests on `typescript@6`, the last major with the classic JavaScript compiler API.
+
+TypeScript 7 removed `createSourceFile` from the main JavaScript export. Review that move in the Dependabot major update so the known incompatibility does not mask changes in Next.js, Astro or wrangler each month.
 
 To run it locally after `npm run build`:
 
@@ -44,7 +46,7 @@ When a run fails, the line that says `FAIL` names the half:
 | An adapter under `fixture recall` | An extractor stopped yielding a record for a shape the README documents. | Fix the extractor and add the regression case. |
 | `the Next.js fixture typechecks`, `the Astro fixture typechecks` | Upstream renamed or removed an export, a signature or a config key the fixture uses. | Read the release notes. If a file name, export name or config key an extractor reads has moved, change the extractor, its regression case and the fixture together. If only types moved, change the fixture. |
 | `wrangler accepts apps/api/wrangler.jsonc` | wrangler no longer takes a key the fixture sets. | Read how `src/extractors/cloudflare.ts` takes that key, and change both if it has moved. |
-| `rimlatch typechecks on typescript`, `rimlatch's test suite passes on it` | The compiler API the extractors are written against has moved. | The `typescript` range in `package.json` keeps installs on a release that works. Plan the move to the newer API, or hold the range on purpose and say so in the Dependabot PR. |
+| `rimlatch typechecks on typescript 6`, `rimlatch's test suite passes on it` | The copy failed on the latest TypeScript 6 release. | Compare the diagnostics or failing tests with the compiler in `package-lock.json`. TypeScript 6 is outside the `^5.8.3` range in `package.json`. If only 6 fails, fix compatibility before widening that range. Review TypeScript 7 separately in the Dependabot PR. |
 
 ## Quarterly review
 

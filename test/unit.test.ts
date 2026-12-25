@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { canonicalJson, extract, STARTER_POLICY, type Finding, type Report } from "../src/index.js";
-import { checkChange, git, isoDate, makeRepo, POLICY, rimlatch, write, type Files } from "./helpers.js";
+import { checkChange, git, isoDate, makeRepo, POLICY, rimlatch, tempDir, write, type Files } from "./helpers.js";
 
 const ROUTE = "export async function GET() {\n  return Response.json([]);\n}\n";
 const WRANGLER_LOCKED = 'name = "api"\nworkers_dev = false\npreview_urls = false\n';
@@ -159,11 +159,109 @@ test("Astro endpoints honour prerender and the configured output", () => {
     write(dir, files(output));
     const { lock } = extract(dir, STARTER_POLICY);
     assert.deepEqual(lock.adapters, ["astro"]);
+    assert.deepEqual(lock.entries.find((e) => e.kind === "server-action")?.abuseControls, ["rateLimit"]);
     return Object.fromEntries(lock.entries.map((e) => [`${e.method} ${e.target}`, e.rendered]));
   };
   const action = "POST action:src/actions/index.ts#newsletter.join";
   assert.deepEqual(rendered("static"), { "POST /api/contact": "server", "GET /api/default": "static", "GET /feed.xml": "static", [action]: "server" });
   assert.deepEqual(rendered("server"), { "POST /api/contact": "server", "GET /api/default": "server", "GET /feed.xml": "static", [action]: "server" });
+});
+
+test("Astro actions distinguish inline calls from helpers and wrappers", (t) => {
+  const dir = tempDir(t);
+  write(dir, {
+    "astro.config.mjs": "export default {};",
+    "src/actions/index.ts": `
+      function authorise() { requireRole(); }
+      async function save() { requireUser(); }
+      const handler = async () => { authorise(); rateLimit(); };
+      const wrapped = withAuth(async () => { requireUser(); });
+      const options = { handler: save } as const;
+      export const server = {
+        arrow: defineAction({ handler: async () => { requireUser(); rateLimit(); } }),
+        expression: defineAction({ handler: async function () { requireUser(); } }),
+        method: defineAction({ async handler() { requireUser(); } }),
+        local: defineAction(options),
+        short: defineAction({ handler }),
+        wrapper: defineAction({ handler: withAuth(async () => { rateLimit(); }) }),
+        namedWrapper: defineAction({ handler: wrapped }),
+      };`,
+  });
+  const { entries } = extract(dir, { ...STARTER_POLICY, guardSymbols: [...STARTER_POLICY.guardSymbols, "withAuth"] }).lock;
+  const inline = { symbol: "requireUser", via: "inline" };
+  const wrapper = { symbol: "withAuth", via: "wrapper" };
+  assert.deepEqual(Object.fromEntries(entries.map((e) => [e.target.split("#")[1], [e.guards, e.abuseControls]])), {
+    arrow: [[inline], ["rateLimit"]],
+    expression: [[inline], []],
+    method: [[inline], []],
+    local: [[inline], []],
+    short: [[{ symbol: "requireRole", via: "wrapper" }], ["rateLimit"]],
+    wrapper: [[wrapper], ["rateLimit"]],
+    namedWrapper: [[inline, wrapper], []],
+  });
+});
+
+test("Astro actions never borrow guards or abuse controls from other options or actions", (t) => {
+  const dir = tempDir(t);
+  write(dir, {
+    "astro.config.mjs": "export default {};",
+    "src/actions/index.ts": `
+      import { external } from "./other";
+      const handler = () => { requireUser(); rateLimit(); };
+      export const server = {
+        guarded: defineAction({ handler }),
+        spreadFirst: defineAction({ ...base, handler }),
+        lastGuarded: defineAction({ handler: () => true, handler }),
+        lastOpen: defineAction({ handler, handler: () => true }),
+        open: defineAction({ input: refine(requireUser(), () => rateLimit()), handler: () => true }),
+        absent: defineAction({ input: requireUser() }),
+        spread: defineAction({ handler, ...extra }),
+        computed: defineAction({ handler, [key]: external }),
+        imported: defineAction({ input: rateLimit(), handler: external }),
+        unknown: defineAction(optionsFor(requireUser())),
+      };`,
+  });
+  const { entries } = extract(dir, STARTER_POLICY).lock;
+  const actions = Object.fromEntries(entries.map((e) => [e.target.split("#")[1], e]));
+  for (const name of ["guarded", "spreadFirst", "lastGuarded"]) {
+    assert.deepEqual(actions[name].guards, [{ symbol: "requireUser", via: "inline" }], name);
+    assert.deepEqual(actions[name].abuseControls, ["rateLimit"], name);
+  }
+  for (const name of ["open", "lastOpen", "absent", "spread", "computed", "imported", "unknown"]) {
+    assert.deepEqual(actions[name].guards, [], name);
+    assert.deepEqual(actions[name].abuseControls, [], name);
+  }
+});
+
+test("Astro actions do not borrow guards or abuse controls from shadowed top-level names", (t) => {
+  const dir = tempDir(t);
+  write(dir, {
+    "astro.config.mjs": "export default {};",
+    "src/actions/index.ts": `
+      const handler = () => { requireUser(); rateLimit(); };
+      const options = { handler: () => { requireUser(); rateLimit(); } };
+      function save() { requireUser(); }
+      function send() { rateLimit(); }
+      function local() {
+        const handler = () => true;
+        return { local: defineAction({ handler }) };
+      }
+      function parameter(options) { return { parameter: defineAction(options) }; }
+      function nested() {
+        const action = defineAction({ handler: save });
+        function save() { return true; }
+        return action;
+      }
+      function binding({ submit: send }) { return { binding: defineAction({ handler: send }) }; }
+      export const server = { ...local(), ...parameter({ handler: () => true }), nested: nested(), ...binding({ submit: () => true }) };`,
+  });
+  const { entries } = extract(dir, STARTER_POLICY).lock;
+  assert.deepEqual(Object.fromEntries(entries.map((e) => [e.target.split("#")[1], [e.guards, e.abuseControls]])), {
+    local: [[], []],
+    parameter: [[], []],
+    action: [[], []],
+    binding: [[], []],
+  });
 });
 
 test("Markdown and SARIF 2.1.0 reports are well-formed", () => {
