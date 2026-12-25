@@ -23,14 +23,14 @@ A request that fits neither source, or fails one of the three conditions, is dec
 | --- | --- | --- |
 | CI, `.github/workflows/ci.yml` | Every pull request and every push to `main` | `npm run typecheck` and `npm test` on Node 20, 22 and 24. |
 | Dependabot, `.github/dependabot.yml` | Monthly | Opens update PRs for `npm` and for `github-actions`, at most five open version-update PRs per ecosystem (security updates have their own limit). Minor and patch `npm` releases come as one PR, action updates as one PR, a major `npm` release on its own. A `uses:` pinned to a full commit SHA is moved to the new SHA with its version comment. |
-| Upstream canary, `.github/workflows/upstream-canary.yml` | 04:00 UTC on the 1st of each month, and on manual dispatch | Runs `scripts/upstream-canary.mjs` on Node 24 with read-only permissions. A failed run is the notification. |
+| Upstream canary, `.github/workflows/upstream-canary.yml` | 04:00 UTC every Monday, and on manual dispatch | Runs `scripts/upstream-canary.mjs` on Node 24 with read-only permissions. A failed run is the notification. |
 
 The canary has two halves:
 
 - **Fixture recall.** One fixture app per adapter in a temporary git repository. `rimlatch snapshot` must put every expected entry, proxy and Worker config in the lock.
 - **Upstream drift.** In a temporary directory, `typescript@latest` typechecks the Next.js and Astro fixtures against `next@latest` and `astro@latest`. The latest wrangler must accept the Worker fixture's `wrangler.jsonc` with `wrangler deploy --dry-run`. A separate copy of rimlatch must typecheck and pass its tests on `typescript@6`, the last major with the classic JavaScript compiler API.
 
-TypeScript 7 removed `createSourceFile` from the main JavaScript export. Review that move in the Dependabot major update so the known incompatibility does not mask changes in Next.js, Astro or wrangler each month.
+TypeScript 7 removed `createSourceFile` from the main JavaScript export. Review that move in the Dependabot major update so the known incompatibility does not mask changes in Next.js, Astro or wrangler each week.
 
 To run it locally after `npm run build`:
 
@@ -74,7 +74,7 @@ About an hour, once a quarter.
 
    A bypass that works is a vulnerability: handle it as `SECURITY.md` says, and ship the fix with its regression case.
 
-3. **Review the last three upstream canary runs and every open Dependabot PR.** Merge each PR, or close it with the reason.
+3. **Review the quarter's upstream canary runs and every open Dependabot PR.** Merge each PR, or close it with the reason.
 
 ## Releases and rollout
 

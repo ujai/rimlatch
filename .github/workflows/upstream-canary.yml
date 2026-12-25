@@ -1,11 +1,11 @@
 name: Upstream canary
 
-# Monthly: does rimlatch still extract a known surface, and have TypeScript, Next.js, Astro or wrangler moved away
+# Weekly: does rimlatch still extract a known surface, and have TypeScript, Next.js, Astro or wrangler moved away
 # from what its extractors read? See MAINTENANCE.md. A failed run is the notification (GitHub mails the
 # maintainers), so the job needs no write permission.
 on:
   schedule:
-    - cron: "0 4 1 * *" # 04:00 UTC on the 1st
+    - cron: "0 4 * * 1" # 04:00 UTC every Monday
   workflow_dispatch:
 
 permissions: {}

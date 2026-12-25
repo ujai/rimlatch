@@ -28,7 +28,7 @@ Attack-surface lockfile and security regression gate for TypeScript & Cloudflare
 - `test/regressions.test.ts` — the R1–R5 acceptance suite. Each case must exit `1` on the bad diff and `0` on the fix, in a real temporary git repository.
 - `test/probe.test.ts` — the `probe` suite. Loopback `node:http` servers only (`--allow-loopback`); a test must never reach an external host.
 - `test/action.test.ts` — runs the `run:` script of `action.yml` itself under `bash`, in `check` and `probe` mode. Loopback only, as above. Inputs reach that script through `env: RL_*`, never `${{ }}` inside `run:`.
-- `scripts/upstream-canary.mjs` — the monthly upstream canary (`.github/workflows/upstream-canary.yml`): one fixture app per adapter and the lock records each must yield, then drift checks against the newest `typescript`, `next`, `astro` and `wrangler`. Plain Node, outside `tsconfig.json` and the package. Every install and copy goes to a temporary directory outside the repo; `package.json` and `package-lock.json` are never written.
+- `scripts/upstream-canary.mjs` — the weekly upstream canary (`.github/workflows/upstream-canary.yml`): one fixture app per adapter and the lock records each must yield, then drift checks against the newest `typescript`, `next`, `astro` and `wrangler`. Plain Node, outside `tsconfig.json` and the package. Every install and copy goes to a temporary directory outside the repo; `package.json` and `package-lock.json` are never written.
 - `MAINTENANCE.md` — the scope gate for a new rule, the automated maintenance, the quarterly review and the release contract.
 
 ## Changing behaviour
