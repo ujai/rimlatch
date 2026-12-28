@@ -12,7 +12,7 @@ export interface CheckOptions {
   base?: string;
   /** Public build output to scan, relative to `dir`. */
   build?: string;
-  /** YYYY-MM-DD override for suppression expiry; defaults to the current UTC date. */
+  /** YYYY-MM-DD override for suppression expiry; defaults to the current UTC date. Anything else is a `ConfigError`. */
   today?: string;
 }
 
@@ -172,7 +172,7 @@ export function check(options: CheckOptions): Report {
     basePolicy,
     lockOnDisk: readRegularFile(join(dir, LOCK_FILE), LOCK_FILE),
     build: root === undefined ? undefined : scanBuild(root, options.build!, privateEnvKeys),
-    today: options.today ?? new Date().toISOString().slice(0, 10),
+    today: options.today === undefined ? new Date().toISOString().slice(0, 10) : options.today,
   });
   return { status: reportStatus(findings), base: base ?? null, ratchet: baseLock !== null, findings };
 }
