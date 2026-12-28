@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { VERSION } from "./format.js";
 import { DEFAULT_PROBE_POLICY, matchesAny, parseProbePolicy, POLICY_FILE, type ProbePolicyFile } from "./policy.js";
 import { ConfigError, readRegularFile } from "./repo.js";
-import { applySuppressions, findingOrder, isProbeRule, reportStatus, RULES } from "./rules.js";
+import { applySuppressions, assertToday, findingOrder, isProbeRule, reportStatus, RULES } from "./rules.js";
 import { assertProbeTarget, classifyAddress, systemLookup, type TargetOptions } from "./ssrf.js";
 import type { Finding, Report, ResolvedProbePolicy } from "./types.js";
 
@@ -20,7 +20,7 @@ export interface ProbeOptions extends TargetOptions {
   timeout?: number;
   /** Bytes of any one response body read before the connection is dropped. */
   maxBytes?: number;
-  /** YYYY-MM-DD override for suppression expiry; defaults to the current UTC date. */
+  /** YYYY-MM-DD override for suppression expiry; defaults to the current UTC date. Anything else is a `ConfigError`. */
   today?: string;
 }
 
@@ -386,6 +386,9 @@ export function probeWithFetch(options: ProbeOptions, request: typeof fetch): Pr
 async function run(options: ProbeOptions, transport: Transport): Promise<Report> {
   const timeout = options.timeout === undefined ? 8000 : assertLimit(options.timeout, "timeout", MAX_TIMEOUT);
   const maxBytes = options.maxBytes === undefined ? 262_144 : assertLimit(options.maxBytes, "maxBytes");
+  // Refused here, before any lookup or request, rather than when the suppressions are applied.
+  const today = options.today === undefined ? new Date().toISOString().slice(0, 10) : options.today;
+  assertToday(today);
   const { policy, file } = loadProbePolicy(options);
   const rules = policy.probe;
   if (!URL.canParse(options.url)) throw new ConfigError("not a valid URL");
@@ -524,7 +527,7 @@ async function run(options: ProbeOptions, transport: Transport): Promise<Report>
   );
   if (siblings.signal.aborted) throw failure;
 
-  applySuppressions(findings, policy, options.today ?? new Date().toISOString().slice(0, 10), file, (s) => (isProbeRule(s.rule) ? "POL002" : undefined));
+  applySuppressions(findings, policy, today, file, (s) => (isProbeRule(s.rule) ? "POL002" : undefined));
   findings.sort(findingOrder);
   return { status: reportStatus(findings), base: null, ratchet: false, probe: { url: display(start), finalUrl: display(landing.url) }, findings };
 }

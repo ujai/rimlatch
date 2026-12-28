@@ -705,6 +705,19 @@ test("PROBE: the first failed secondary request cancels its siblings", async (t)
   assert.ok((await cancelled) - started < 10_000, "the hung request is dropped at once, not when its deadline passes");
 });
 
+test("PROBE: a today that is not a real YYYY-MM-DD day is refused before any request", async (t) => {
+  const dir = tempDir(t);
+  for (const today of ["2026-13-45", "", "2026-02-30", null, 20_261_228, { toString: () => "2026-12-28" }] as unknown as string[]) {
+    const transport = countingFetch();
+    await assert.rejects(
+      probe({ url: "http://93.184.216.34/", dir, fetch: transport.fetch, today }),
+      (err: Error) => err instanceof ConfigError && err.message === "today must be a YYYY-MM-DD calendar date",
+      String(today),
+    );
+    assert.equal(transport.calls(), 0, String(today));
+  }
+});
+
 test("PROBE: timeout and maxBytes are validated by probe() itself, and by the CLI", async (t) => {
   const dir = tempDir(t);
   const invalid = async (options: Partial<ProbeOptions>, message: string): Promise<void> => {

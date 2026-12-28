@@ -1,5 +1,5 @@
 import { globMatch, isSecretShaped, LOCK_FILE, matchesAny, POLICY_FILE } from "./policy.js";
-import { canonicalJson, cmp } from "./repo.js";
+import { canonicalJson, cmp, ConfigError } from "./repo.js";
 import type { Finding, HeaderRule, Report, ResolvedPolicy, ScriptOrigin, Severity, Suppression, SurfaceEntry, RimLatch } from "./types.js";
 
 export const RULES: Record<string, { severity: Severity; title: string }> = {
@@ -58,7 +58,7 @@ export interface RuleInput {
   /** Text of the committed `rimlatch.lock.json`, null when absent. */
   lockOnDisk: string | null;
   build?: BuildScan;
-  /** YYYY-MM-DD (UTC). */
+  /** YYYY-MM-DD (UTC); anything else is a `ConfigError`. */
   today: string;
 }
 
@@ -87,15 +87,30 @@ const moveKey = (e: SurfaceEntry): string => `${e.framework}\0${entryKey(e)}`;
 
 const added = (head: readonly string[], base: readonly string[]): string[] => head.filter((v) => !base.includes(v));
 
-function suppressionProblem(s: Suppression, maxDays: number, today: string): string | undefined {
+/** Epoch milliseconds of a real UTC calendar day written `YYYY-MM-DD`; undefined for anything else, non-strings included. */
+function utcDay(day: unknown): number | undefined {
+  if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return undefined;
+  const ms = Date.parse(`${day}T00:00:00Z`);
+  return !Number.isNaN(ms) && new Date(ms).toISOString().slice(0, 10) === day ? ms : undefined;
+}
+
+/**
+ * The day suppressions are judged against, as epoch milliseconds. Anything but a real `YYYY-MM-DD` day is a
+ * `ConfigError`: a day that cannot be compared would wave every expired or over-long suppression through.
+ */
+export function assertToday(today: unknown): number {
+  const ms = utcDay(today);
+  if (ms === undefined) throw new ConfigError("today must be a YYYY-MM-DD calendar date");
+  return ms;
+}
+
+function suppressionProblem(s: Suppression, maxDays: number, today: number): string | undefined {
   if (NEVER_SUPPRESSIBLE.has(s.rule)) return `${s.rule} can never be suppressed`;
   if (s.reason.trim() === "") return "missing reason";
-  const expires = Date.parse(`${s.expires}T00:00:00Z`);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s.expires) || Number.isNaN(expires) || new Date(expires).toISOString().slice(0, 10) !== s.expires) {
-    return `invalid expires date "${s.expires}" (want YYYY-MM-DD)`;
-  }
-  if (s.expires < today) return `expired on ${s.expires}`;
-  const days = Math.round((expires - Date.parse(`${today}T00:00:00Z`)) / 86_400_000);
+  const expires = utcDay(s.expires);
+  if (expires === undefined) return `invalid expires date "${s.expires}" (want YYYY-MM-DD)`;
+  if (expires < today) return `expired on ${s.expires}`;
+  const days = (expires - today) / 86_400_000;
   return days > maxDays ? `expires in ${days} days, beyond maxSuppressionDays (${maxDays})` : undefined;
 }
 
@@ -103,6 +118,7 @@ function suppressionProblem(s: Suppression, maxDays: number, today: string): str
  * Marks the findings each valid suppression covers and adds a `POL002` for every invalid one. A suppression that
  * matches nothing is reported under `unmatchedRule`'s rule: `POL002` when nothing in this run could have matched it,
  * `POL003` (review) when a ratchet rule matches nothing against this base alone and another base may still need it.
+ * A `today` that is not a real `YYYY-MM-DD` day is a `ConfigError`, whether or not the policy has suppressions.
  */
 export function applySuppressions(
   findings: Finding[],
@@ -114,9 +130,10 @@ export function applySuppressions(
   const invalid = (target: string, message: string, rule: "POL002" | "POL003" = "POL002"): void => {
     findings.push({ rule, severity: RULES[rule].severity, target, message, file });
   };
+  const now = assertToday(today);
   for (const s of policy.suppressions) {
     const label = `suppression ${s.rule} ${s.target}`;
-    const problem = suppressionProblem(s, policy.maxSuppressionDays, today);
+    const problem = suppressionProblem(s, policy.maxSuppressionDays, now);
     if (problem) {
       invalid(label, problem);
       continue;

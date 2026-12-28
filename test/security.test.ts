@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { check, extract, globMatch, STARTER_POLICY, type Finding, type Report, type RimLatch } from "../src/index.js";
+import { check, ConfigError, extract, globMatch, POLICY_FILE, STARTER_POLICY, type Finding, type Report, type RimLatch } from "../src/index.js";
+import { applySuppressions } from "../src/rules.js";
 import { checkChange, git, isoDate, makeRepo, POLICY, rimlatch, write, type Files } from "./helpers.js";
 
 const NEXT = { "next.config.mjs": "export default {};\n" };
@@ -335,6 +336,22 @@ test("S6: a suppression is live through its expires date and blocks the day afte
   ]);
   assert.equal(on("2026-10-12").status, "pass", "exactly maxSuppressionDays ahead is allowed");
   assert.match(on("2026-10-11").findings.find((f) => f.rule === "POL002")?.message ?? "", /expires in 91 days, beyond maxSuppressionDays \(90\)/);
+});
+
+test("S6: a today that is not a real YYYY-MM-DD day is a configuration error, never a skipped expiry check", () => {
+  const repo = (expires: string): string =>
+    makeRepo({ "rimlatch.policy.json": { ...POLICY, suppressions: [{ rule: "CF002", target: CF002_TARGET, reason: "staging-only worker", expires }] }, "wrangler.toml": WRANGLER_OPEN });
+  const farAhead = repo("2099-01-01");
+  const longExpired = repo("2020-01-01");
+  const refused = (err: Error): boolean => err instanceof ConfigError && err.message === "today must be a YYYY-MM-DD calendar date";
+  for (const today of ["2026-13-45", "", "2026-02-30", "2026-12-28T00:00:00Z", " 2026-12-28", "20261228", null, 20_261_228, { toString: () => "2026-12-28" }] as unknown as string[]) {
+    const label = String(today);
+    assert.throws(() => check({ dir: farAhead, today }), refused, label);
+    assert.throws(() => check({ dir: longExpired, today }), refused, label);
+    assert.throws(() => applySuppressions([], { suppressions: [], maxSuppressionDays: 90 }, today, POLICY_FILE, () => undefined), refused, label);
+  }
+  assert.deepEqual(check({ dir: farAhead, today: "2026-12-28" }).findings.filter((f) => f.rule === "POL002").map((f) => f.message), ["expires in 26302 days, beyond maxSuppressionDays (90)"]);
+  assert.deepEqual(check({ dir: longExpired, today: "2026-12-28" }).findings.filter((f) => f.rule === "POL002").map((f) => f.message), ["expired on 2020-01-01"]);
 });
 
 test("S6: POL002 cannot suppress itself, and an unreadable policy is a configuration error", () => {
