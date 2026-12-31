@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import type { Guard, Report, RimLatch } from "../src/index.js";
 import { checkChange, commitSnapshot, git, isoDate, makeRepo, POLICY, rimlatch, write, type Files, type RunResult } from "./helpers.js";
 
 /** The bad diff must block (exit 1) with every expected finding; reverting it must pass (exit 0). */
@@ -220,4 +223,118 @@ test("R6: a suppression staging already merged is reviewed there, and still cove
   const removed = checkChange(dir, policy());
   assert.equal(removed.status, 0, removed.stdout + removed.stderr);
   assert.match(removed.stdout, /^rimlatch: PASS /);
+});
+
+const NEXT_PROXY: Files = {
+  "next.config.mjs": "export default {};\n",
+  "rimlatch.policy.json": POLICY,
+  "proxy.ts": `import { auth } from "@/lib/auth";
+export function proxy(request: Request) {
+  return auth.api.getSession({ headers: request.headers });
+}
+export const config = { matcher: ["/api/:path*"] };
+`,
+};
+const OPEN_GET = "export async function GET() {\n  return Response.json([]);\n}\n";
+const INLINE_GET = 'import { requireUser } from "@/lib/auth";\nexport async function GET() {\n  await requireUser();\n  return Response.json([]);\n}\n';
+const WRAPPER_GET = 'import { requireUser } from "@/lib/auth";\nasync function gate() {\n  await requireUser();\n}\nexport async function GET() {\n  await gate();\n  return Response.json([]);\n}\n';
+const PROXY_ONLY = "relies solely on a Next\\.js proxy guard; enforce auth in the handler or a wrapper";
+const VIA_PROXY: Guard = { symbol: "proxy:proxy.ts", via: "proxy" };
+
+/** The `status` of the JSON report for the working tree against HEAD. */
+const statusOf = (dir: string): Report["status"] => (JSON.parse(rimlatch(dir, "check", "--base", "HEAD", "--format", "json").stdout) as Report).status;
+/** The guards the committed-to-be lock records for one entry key. */
+const guardsOf = (dir: string, key: string): Guard[] | undefined =>
+  (JSON.parse(readFileSync(join(dir, "rimlatch.lock.json"), "utf8")) as RimLatch).entries.find((e) => `${e.method} ${e.target}` === key)?.guards;
+
+test("R7: a new Next.js route guarded only by the proxy is reviewed until its handler or a wrapper guards it, or it is declared public", () => {
+  const dir = makeRepo(NEXT_PROXY);
+  const file = "app/api/export/route.ts";
+  const reviewed = checkChange(dir, { [file]: OPEN_GET });
+  assert.equal(reviewed.status, 0, reviewed.stdout + reviewed.stderr);
+  assert.match(reviewed.stdout, /^rimlatch: REVIEW - 0 blocking, 1 for review, 0 suppressed /);
+  assert.match(reviewed.stdout, new RegExp(`REVIEW\\s+AUTH003\\s+GET /api/export\\n\\s+new server entry ${PROXY_ONLY}`));
+  assert.equal(statusOf(dir), "review");
+  assert.deepEqual(guardsOf(dir, "GET /api/export"), [VIA_PROXY]);
+
+  for (const [route, via] of [[INLINE_GET, "inline"], [WRAPPER_GET, "wrapper"]] as const) {
+    const passed = checkChange(dir, { [file]: route });
+    assert.equal(passed.status, 0, passed.stdout + passed.stderr);
+    assert.match(passed.stdout, /^rimlatch: PASS - 0 blocking, 0 for review, 0 suppressed /);
+    assert.equal(statusOf(dir), "pass");
+    assert.deepEqual(guardsOf(dir, "GET /api/export"), [VIA_PROXY, { symbol: "requireUser", via }]);
+  }
+
+  // Declaring it public is the other way out, and is itself put in front of a reviewer.
+  const declared = checkChange(dir, { [file]: OPEN_GET, "rimlatch.policy.json": { ...POLICY, publicRoutes: ["GET /api/export"] } });
+  assert.equal(declared.status, 0, declared.stdout + declared.stderr);
+  assert.ok(!declared.stdout.includes("AUTH003"), declared.stdout);
+  assert.match(declared.stdout, /REVIEW\s+POL001\s+added publicRoutes GET \/api\/export/);
+});
+
+test("R7: a Next.js route that drops its own guard and keeps only the proxy blocks and is flagged as proxy-only", () => {
+  const file = "app/api/children/route.ts";
+  for (const guarded of [INLINE_GET, WRAPPER_GET]) {
+    const dir = makeRepo({ ...NEXT_PROXY, [file]: guarded });
+    assertRegression(dir, { [file]: OPEN_GET }, { [file]: guarded }, [
+      /^rimlatch: BLOCK - 1 blocking, 1 for review, 0 suppressed /,
+      /BLOCK\s+AUTH001\s+GET \/api\/children\n\s+lost guard requireUser/,
+      new RegExp(`REVIEW\\s+AUTH003\\s+GET /api/children\\n\\s+entry now ${PROXY_ONLY}`),
+    ]);
+    assert.equal(statusOf(dir), "pass");
+  }
+});
+
+test("R7: a proxy-only Next.js route already on base raises nothing while its guards stay as they are", () => {
+  const file = "app/api/legacy/route.ts";
+  const dir = makeRepo({ ...NEXT_PROXY, [file]: OPEN_GET });
+  assert.deepEqual(guardsOf(dir, "GET /api/legacy"), [VIA_PROXY]);
+  const changes: Files[] = [
+    { "src/lib/one.ts": "export const one = 1;\n" },
+    { [file]: OPEN_GET.replace("[]", "[1]") },
+    // A moved file keeps its history, so the route is no more a new entry than before.
+    { [file]: null, "app/(admin)/api/legacy/route.ts": OPEN_GET },
+  ];
+  for (const change of changes) {
+    const passed = checkChange(dir, change);
+    assert.equal(passed.status, 0, passed.stdout + passed.stderr);
+    assert.match(passed.stdout, /^rimlatch: PASS - 0 blocking, 0 for review, 0 suppressed /);
+    assert.equal(statusOf(dir), "pass");
+  }
+});
+
+test("R7: a new Cloudflare Pages route guarded only by its _middleware proxy is not flagged", () => {
+  const openGet = "export const onRequestGet = async () => Response.json([]);\n";
+  const dir = makeRepo({
+    "rimlatch.policy.json": POLICY,
+    "functions/_middleware.ts": "export async function onRequest(context) {\n  await requireUser(context);\n  return context.next();\n}\n",
+    "functions/index.ts": openGet,
+  });
+  const passed = checkChange(dir, { "functions/api/users.ts": openGet });
+  assert.equal(passed.status, 0, passed.stdout + passed.stderr);
+  assert.match(passed.stdout, /^rimlatch: PASS - 0 blocking, 0 for review, 0 suppressed /);
+  assert.equal(statusOf(dir), "pass");
+  assert.deepEqual(guardsOf(dir, "GET /api/users"), [{ symbol: "proxy:functions/_middleware.ts", via: "proxy" }]);
+});
+
+test("R7: an AUTH003 suppression silences the finding, is reviewed when it matches nothing against a base, and is left alone without one", () => {
+  const suppression = { rule: "AUTH003", target: "GET /api/export", reason: "session is checked in the proxy until the handler migration lands", expires: isoDate(30) };
+  const dir = makeRepo({ ...NEXT_PROXY, "rimlatch.policy.json": { ...POLICY, suppressions: [suppression] } });
+
+  // No base, no ratchet: the rule could not have run, so the suppression is not judged.
+  const skipped = rimlatch(dir, "check", "--format", "json");
+  assert.equal(skipped.status, 0, skipped.stdout + skipped.stderr);
+  const report = JSON.parse(skipped.stdout) as Report;
+  assert.deepEqual([report.status, report.ratchet, report.findings], ["pass", false, []]);
+
+  const unmatched = rimlatch(dir, "check", "--base", "HEAD");
+  assert.equal(unmatched.status, 0, unmatched.stdout + unmatched.stderr);
+  assert.match(unmatched.stdout, /^rimlatch: REVIEW - 0 blocking, 1 for review, 0 suppressed /);
+  assert.match(unmatched.stdout, /REVIEW\s+POL003\s+suppression AUTH003 GET \/api\/export\n\s+matches no finding against this base; remove it once no branch still needs it/);
+
+  const silenced = checkChange(dir, { "app/api/export/route.ts": OPEN_GET });
+  assert.equal(silenced.status, 0, silenced.stdout + silenced.stderr);
+  assert.match(silenced.stdout, /^rimlatch: PASS - 0 blocking, 0 for review, 1 suppressed /);
+  assert.match(silenced.stdout, new RegExp(`SUPPRESSED AUTH003\\s+GET /api/export\\n\\s+new server entry ${PROXY_ONLY}`));
+  assert.equal(statusOf(dir), "pass");
 });

@@ -295,7 +295,6 @@ function pinnedGet({ url, addresses, headers, signal, maxBytes, wantBody }: Outg
     if (options.all) callback(null, addresses);
     else callback(null, addresses[0].address, addresses[0].family);
   };
-  // `Promise.withResolvers` needs Node 22; `engines` still admits Node 20.
   return new Promise((done, fail) => {
     const request = url.protocol === "https:" ? httpsRequest : httpRequest;
     const req = request(url, { method: "GET", agent: false, headers, signal, lookup }, (res) => {

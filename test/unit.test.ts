@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { canonicalJson, extract, STARTER_POLICY, type Finding, type Report } from "../src/index.js";
+import { canonicalJson, evaluate, extract, STARTER_POLICY, type Finding, type Guard, type Report, type RimLatch, type SurfaceEntry } from "../src/index.js";
 import { checkChange, git, isoDate, makeRepo, POLICY, rimlatch, tempDir, write, type Files } from "./helpers.js";
 
 const ROUTE = "export async function GET() {\n  return Response.json([]);\n}\n";
@@ -362,4 +362,52 @@ test("snapshot --init writes a starter policy once and never overwrites it", () 
   write(dir, { "rimlatch.policy.json": POLICY });
   rimlatch(dir, "snapshot", "--init");
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "rimlatch.policy.json"), "utf8")), POLICY);
+});
+
+test("AUTH003: only a Next.js entry that arrives with, or is reduced to, a proxy guard alone is reviewed", () => {
+  const proxy: Guard = { symbol: "proxy:proxy.ts", via: "proxy" };
+  const entry = (over: Partial<SurfaceEntry> = {}): SurfaceEntry => ({
+    kind: "route",
+    framework: "nextjs",
+    method: "GET",
+    target: "/api/a",
+    file: "app/api/a/route.ts",
+    rendered: "server",
+    routing: "file",
+    guards: [proxy],
+    abuseControls: [],
+    ...over,
+  });
+  const lock = (...entries: SurfaceEntry[]): RimLatch => ({ schemaVersion: 2, adapters: ["nextjs"], entries, proxies: [], workers: [], headers: [], publicEnvKeys: [], scriptOrigins: [] });
+  const auth003 = (before: SurfaceEntry | null, now: SurfaceEntry, publicRoutes: string[] = []): string[] => {
+    const head = lock(now);
+    const policy = { ...STARTER_POLICY, publicRoutes };
+    const findings = evaluate({ head, base: before ? lock(before) : lock(), policy, basePolicy: policy, lockOnDisk: canonicalJson(head), today: isoDate(0) });
+    return findings.filter((f) => f.rule === "AUTH003").map((f) => `${f.severity} ${f.target}: ${f.message}`);
+  };
+  const tail = "relies solely on a Next.js proxy guard; enforce auth in the handler or a wrapper";
+  const direct = (via: "inline" | "wrapper"): Guard => ({ symbol: "requireUser", via });
+
+  assert.deepEqual(auth003(null, entry()), [`review GET /api/a: new server entry ${tail}`]);
+  assert.deepEqual(auth003(entry({ rendered: "static" }), entry()), [`review GET /api/a: entry became server-rendered and ${tail}`]);
+  for (const via of ["inline", "wrapper"] as const) {
+    assert.deepEqual(auth003(entry({ guards: [proxy, direct(via)] }), entry()), [`review GET /api/a: entry now ${tail}`]);
+    // A guard of its own, new or kept, beside the proxy.
+    assert.deepEqual(auth003(null, entry({ guards: [proxy, direct(via)] })), []);
+    assert.deepEqual(auth003(entry({ guards: [proxy, direct(via)] }), entry({ guards: [proxy, direct(via)] })), []);
+  }
+  // Tightening, or standing still, is not a finding: an entry gains the proxy, or already had it alone.
+  assert.deepEqual(auth003(entry({ guards: [] }), entry()), []);
+  assert.deepEqual(auth003(entry(), entry()), []);
+  // No guard at all is AUTH002's, a worker is excluded, and a prerendered entry is not reachable code.
+  assert.deepEqual(auth003(null, entry({ guards: [] })), []);
+  assert.deepEqual(auth003(null, entry({ kind: "worker" })), []);
+  assert.deepEqual(auth003(null, entry({ rendered: "static" })), []);
+  // A public route owes no guard, whichever way it came to have the proxy alone.
+  assert.deepEqual(auth003(null, entry(), ["GET /api/a"]), []);
+  assert.deepEqual(auth003(entry({ guards: [proxy, direct("inline")] }), entry(), ["GET /api/a"]), []);
+  // Cloudflare Pages: its proxy is not what Next.js's policy is about.
+  const pages = (guards: Guard[]): SurfaceEntry => entry({ framework: "cloudflare-pages", file: "functions/api/a.ts", guards });
+  assert.deepEqual(auth003(null, pages([proxy])), []);
+  assert.deepEqual(auth003(pages([proxy, direct("inline")]), pages([proxy])), []);
 });

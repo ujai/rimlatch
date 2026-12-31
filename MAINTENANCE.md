@@ -21,11 +21,11 @@ A request that fits neither source, or fails one of the three conditions, is dec
 
 | What | When | It does |
 | --- | --- | --- |
-| CI, `.github/workflows/ci.yml` | Every pull request and every push to `main` | `npm run typecheck` and `npm test` on Node 20, 22, 24 and 26. |
+| CI, `.github/workflows/ci.yml` | Every pull request and every push to `main` | `npm run typecheck` and `npm test` on Node 22, 24 and 26. |
 | Dependabot, `.github/dependabot.yml` | Monthly | Opens update PRs for `npm` and for `github-actions`, at most five open version-update PRs per ecosystem (security updates have their own limit). Minor and patch `npm` releases come as one PR, action updates as one PR, a major `npm` release on its own. A `uses:` pinned to a full commit SHA is moved to the new SHA with its version comment. |
 | Upstream canary, `.github/workflows/upstream-canary.yml` | 04:00 UTC every Monday, and on manual dispatch | Runs `scripts/upstream-canary.mjs` on Node 24 with read-only permissions. A failed run is the notification. |
 
-Dependabot never raises a new major of `@types/node`: `.github/dependabot.yml` ignores `version-update:semver-major` for it. `engines` in `package.json` puts the floor at Node 20.12 and CI runs Node 20, 22, 24 and 26, so types from a later major would let code typecheck against APIs those versions do not have. Minor and patch releases still arrive in the grouped PR. Raise the major by hand in the PR that moves the floor.
+Dependabot never raises a new major of `@types/node`: `.github/dependabot.yml` ignores `version-update:semver-major` for it. `engines` in `package.json` puts the floor at Node 22.12 and CI runs Node 22, 24 and 26, so types from a later major would let code typecheck against APIs those versions do not have. Minor and patch releases still arrive in the grouped PR. Raise the major by hand in the PR that moves the floor.
 
 The canary has two halves:
 
