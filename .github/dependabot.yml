@@ -15,7 +15,7 @@ updates:
       npm-minor-patch:
         update-types: [minor, patch]
     ignore:
-      # `engines` puts the floor at Node 20.12 and CI runs 20, 22, 24 and 26: types from a later major would let code
+      # `engines` puts the floor at Node 22.12 and CI runs 22, 24 and 26: types from a later major would let code
       # typecheck against APIs those versions do not have. Raise it by hand when the floor moves (MAINTENANCE.md).
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]

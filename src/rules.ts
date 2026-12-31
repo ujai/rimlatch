@@ -7,6 +7,7 @@ export const RULES: Record<string, { severity: Severity; title: string }> = {
   SURF002: { severity: "block", title: "Framework adapter disappeared" },
   AUTH001: { severity: "block", title: "Existing entry lost a guard" },
   AUTH002: { severity: "block", title: "New server entry has no guard" },
+  AUTH003: { severity: "review", title: "Next.js entry relies solely on proxy guard" },
   DATA001: { severity: "block", title: "More tenant queries without an owner predicate" },
   EDGE001: { severity: "block", title: "Write entry without abuse control" },
   CF001: { severity: "block", title: "Secret-shaped key in wrangler vars" },
@@ -39,7 +40,7 @@ export const isProbeRule = (rule: string): boolean => rule.startsWith("PROBE");
 /** Policy findings cannot be waved through by the policy they report on. */
 const NEVER_SUPPRESSIBLE = new Set(["POL001", "POL002", "POL003"]);
 /** Rules that can only fire against a base lock: without one, an unmatched suppression proves nothing. */
-const RATCHET_RULES = new Set(["SURF002", "AUTH001", "AUTH002", "DATA001", "EDGE001", "STATIC001"]);
+const RATCHET_RULES = new Set(["SURF002", "AUTH001", "AUTH002", "AUTH003", "DATA001", "EDGE001", "STATIC001"]);
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE", "ALL"]);
 const NON_PRODUCTION_ENV = /^(?:dev|development|local|preview|staging|test)$/i;
 
@@ -167,6 +168,7 @@ export function evaluate(input: RuleInput): Finding[] {
     findings.push({ rule, severity: RULES[rule].severity, target, message, ...(file ? { file } : {}) });
   };
   const isPublic = (e: SurfaceEntry): boolean => matchesAny(policy.publicRoutes, entryKey(e));
+  const isProxyOnly = (e: SurfaceEntry): boolean => e.guards.length > 0 && e.guards.every((g) => g.via === "proxy");
   const writeFiles = new Set(head.entries.filter((e) => WRITE_METHODS.has(e.method)).map((e) => e.file));
 
   // --- Head-only rules -------------------------------------------------------------------------
@@ -242,9 +244,15 @@ export function evaluate(input: RuleInput): Finding[] {
       const write = WRITE_METHODS.has(e.method) && e.kind !== "server-action";
       // A prerendered entry that starts running on the server is as new to an attacker as one that did not exist.
       const nowServer = before !== undefined && before.rendered === "static" && e.rendered === "server";
+      // Next.js does not treat its proxy as an authorisation boundary. A Cloudflare Pages proxy is left alone: it
+      // runs in the same invocation as the route, which is reached only through its `context.next()`.
+      const proxyOnly = e.framework === "nextjs" && e.kind !== "worker" && e.rendered === "server" && isProxyOnly(e) && !isPublic(e);
       if (!before || nowServer) {
         if (e.kind !== "worker" && e.rendered === "server" && e.guards.length === 0 && !isPublic(e)) {
           add("AUTH002", key, `${nowServer ? "entry became server-rendered," : "new server entry"} has no guard and is not listed in publicRoutes`, e.file);
+        }
+        if (proxyOnly) {
+          add("AUTH003", key, `${nowServer ? "entry became server-rendered and" : "new server entry"} relies solely on a Next.js proxy guard; enforce auth in the handler or a wrapper`, e.file);
         }
         if (write && e.guards.length === 0 && e.abuseControls.length === 0 && (e.kind === "worker" || isPublic(e))) {
           add("EDGE001", key, "new public write entry has no abuse control", e.file);
@@ -254,6 +262,7 @@ export function evaluate(input: RuleInput): Finding[] {
       if (!isPublic(e)) {
         for (const lost of added(before.guards.map((g) => g.symbol), e.guards.map((g) => g.symbol))) add("AUTH001", key, `lost guard ${lost}`, e.file);
       }
+      if (proxyOnly && before.guards.some((g) => g.via !== "proxy")) add("AUTH003", key, "entry now relies solely on a Next.js proxy guard; enforce auth in the handler or a wrapper", e.file);
       if (write) for (const lost of added(before.abuseControls, e.abuseControls)) add("EDGE001", key, `lost abuse control ${lost}`, e.file);
     }
 
